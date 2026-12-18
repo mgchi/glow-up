@@ -746,7 +746,8 @@ BETWEEN_COMMANDS = re.compile(r'(?:[\n;|]|(?<![<>])&(?!>))+')
 EVERY_AMPERSAND = re.compile(r'[\n;|&]+')
 REDIRECT_AMPERSAND = re.compile(r'[<>]&|&>')
 # Output sent to the null device or to another output of the same command, written last. It stages nothing.
-SILENCED = re.compile(r'(?:\s+(?:[012]?(?:>>?|<)\s?/dev/null|&>>?\s?/dev/null|[12]?>&[12]))+\s*$')
+# The search starts only at the first blank of a run, so a long run of blanks is read once.
+SILENCED = re.compile(r'(?:(?<!\s)\s+(?:[012]?(?:>>?|<)\s?/dev/null|&>>?\s?/dev/null|[12]?>&[12]))+\s*$')
 
 
 def names_a_send(text: str, word: re.Pattern[str] = SEND_WORD) -> bool:

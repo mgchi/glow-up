@@ -713,6 +713,8 @@ class WhatACommitTakesTests(unittest.TestCase):
                         # Output sent elsewhere stages nothing, and neither do short flags written as one word.
                         "git commit -m Public 2>&1", "git commit -m Public 2>&1 | tail -3", "git commit -m Public >/dev/null 2>&1",
                         "git commit -m Public &> /dev/null", "git commit -m Public 2>/dev/null < /dev/null",
+                        # However many blanks stand before it.
+                        "git commit -m Public  2>&1", "git commit -m Public \t >/dev/null" + " " * 12 + "2>&1",
                         "git commit -qm Public", "git commit -nqsm Public", "git commit -vmPublic",
                         f"{self.named} -qF {shlex.quote(str(self.message))}"):
             with self.subTest(command=command):
@@ -1044,6 +1046,13 @@ class WhatACommitTakesTests(unittest.TestCase):
         with self.assertRaisesRegex(DisclosureError, "ambiguous-git-command"):
             staged_commands(self.index, self.repo, ["echo " + "git " * 30000 + "commit"])
         # A pattern that starts over at every `git` on the line takes ten seconds here.
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_a_long_run_of_blanks_is_read_in_step_with_its_length(self) -> None:
+        started = time.monotonic()
+        staged_commands(self.index, self.repo, ["git commit -m Public" + " " * 30000])
+        staged_commands(self.index, self.repo, ["git status" + "\t" * 30000 + "; git commit -m Public" + " " * 30000 + "2>&1"])
+        # A pattern that starts over at every blank of the run takes ten seconds for each run here.
         self.assertLess(time.monotonic() - started, 2)
 
     def test_a_nested_repository_or_a_moved_submodule_does_not_stop_a_commit(self) -> None:
