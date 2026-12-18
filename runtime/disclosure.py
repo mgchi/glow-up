@@ -5,6 +5,7 @@ import hashlib
 import re
 import stat
 from collections.abc import Iterable
+from itertools import accumulate
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -53,12 +54,13 @@ def regular(path: Path) -> None:
 
 
 def fingerprints(tokens: list[str]) -> set[str]:
-    result: set[str] = set()
-    for offset in range(len(tokens) - WINDOW + 1):
-        text = ' '.join(tokens[offset:offset + WINDOW]).casefold()
-        if len(text) >= 120:
-            result.add(digest_bytes(text.encode()))
-    return result
+    folded = [token.casefold() for token in tokens]
+    # A run counts from 120 characters. Its length is added up first, so most runs in a file
+    # that is not text are never joined or hashed.
+    ends = list(accumulate(map(len, folded), initial=0))
+    return {digest_bytes(' '.join(folded[offset:offset + WINDOW]).encode())
+            for offset in range(len(folded) - WINDOW + 1)
+            if ends[offset + WINDOW] - ends[offset] + WINDOW - 1 >= 120}
 
 
 def secret_matches(text: str) -> set[tuple[str, str]]:
