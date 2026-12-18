@@ -1,11 +1,48 @@
 """Synthetic disclosure checks at streaming boundaries."""
 
+import hashlib
+import random
+import re
 import tempfile
 import time
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 from disclosure import CHUNK, MAX_TOKEN, DisclosureError, DisclosureIndex, RawScanner, build_index
+
+# Words whose lowered form is longer than the word, or holds a mark that is no letter.
+FOLDED_LONGER = ["Straße", "ﬁn", "İl", "ŉa", "ǰo", "ΐ", "ﬃ", "ẞ"]
+BETWEEN_WORDS = [" ", " ", " ", "\n", "\t", "_", "-", ". ", "\u00a0", "\u200b", " \u0307 ", "__", "\u2028"]
+NOT_TEXT = [b"\xff", b"\x80", b"\xc3", b"\xe2\x82", b"\xf0\x9f\x98", b"\xed\xa0\x80", b"\x00"]
+
+
+def word_runs(data: bytes) -> set[str]:
+    """Every run of 24 words a text holds that is long enough to count, read in one piece."""
+    words = re.findall(r"[^\W_]+", data.decode(errors="replace"))
+    runs = (" ".join(words[start:start + 24]).casefold() for start in range(len(words) - 23))
+    return {hashlib.sha256(run.encode()).hexdigest() for run in runs if len(run) >= 120}
+
+
+def made_up_text(rng: random.Random, words: int) -> bytes:
+    """Words of the lengths, letters and breaks that decide whether a run counts and where a chunk may cut it."""
+    # Words of three to five letters put a run of 24 on either side of the 120 characters that count.
+    shortest, longest = rng.choice([(1, 3), (3, 5), (3, 5), (4, 4), (2, 12), (6, 20)])
+    parts: list[bytes] = []
+    for _ in range(words):
+        kind = rng.random()
+        if kind < 0.06:
+            word = rng.choice(FOLDED_LONGER)
+        elif kind < 0.08:
+            word = rng.choice("αβγδεζ数据ابج٣٤") * rng.randint(1, 6)
+        elif kind < 0.085:
+            word = "q" * rng.randint(200, 3000)
+        else:
+            word = "".join(rng.choice("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+                           for _ in range(rng.randint(shortest, longest)))
+        parts.append(word.encode())
+        parts.append(rng.choice(NOT_TEXT) if rng.random() < 0.02 else rng.choice(BETWEEN_WORDS).encode())
+    return b"".join(parts)
 
 
 class DisclosureTests(unittest.TestCase):
@@ -68,6 +105,33 @@ class DisclosureTests(unittest.TestCase):
             self.index.scan(run + "\n" + " ".join(self.phrase.split()[:24]))
         # A search that starts over at every letter of the run takes eight seconds for each scan here.
         self.assertLess(time.monotonic() - started, 2)
+
+    def collected(self, data: bytes, cuts: list[int]) -> DisclosureIndex:
+        index = DisclosureIndex(root=self.root)
+        scanner = RawScanner(index, collecting=True)
+        for start, end in pairwise([0, *cuts, len(data)]):
+            scanner.feed(data[start:end])
+        scanner.feed(b"", final=True)
+        return index
+
+    def test_a_text_cut_anywhere_gives_the_word_runs_it_gives_whole(self) -> None:
+        rng = random.Random(24120)
+        for number in range(240):
+            data = made_up_text(rng, rng.randint(0, 260))
+            cuts = sorted(rng.randrange(len(data) + 1) for _ in range(rng.choice([0, 1, 3, 12, 60])))
+            with self.subTest(text=number, cuts=cuts):
+                index = self.collected(data, cuts)
+                self.assertEqual(index.words, word_runs(data))
+                self.assertEqual(index.files, {hashlib.sha256(data).hexdigest()} if data else set())
+
+    def test_a_text_longer_than_a_chunk_gives_the_word_runs_it_gives_whole(self) -> None:
+        rng = random.Random(65536)
+        for number in range(3):
+            data = made_up_text(rng, 24000)
+            self.assertGreater(len(data), 2 * CHUNK)
+            with self.subTest(text=number):
+                # Fed in one piece, the scanner cuts it itself: inside a word and inside a letter's bytes.
+                self.assertEqual(self.collected(data, []).words, word_runs(data))
 
     def test_a_key_word_before_a_long_blank_run_is_read_in_step_with_its_length(self) -> None:
         started = time.monotonic()
