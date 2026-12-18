@@ -157,7 +157,7 @@ adviser fails or runs past the wait, the lead finishes without it.
 | --- | --- |
 | `~/context/local/personal.md` | Personal context shared across projects |
 | `~/context/workspaces/<name>/` | A registered project's context |
-| `~/context/local/` | Saved memory (a local database) and temporary run files |
+| `~/context/local/` | Saved memory (a local database), the guard's kept index and temporary run files |
 | `~/.config/agent-context/settings.json` | Settings and registrations |
 | `~/.config/agent-context/backups/` | Backups of files the installer changed |
 | `~/.local/share/agent-context/` | Installed runtime and Python environment |

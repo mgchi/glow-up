@@ -1,14 +1,24 @@
 """Synthetic disclosure checks at streaming boundaries."""
 
 import hashlib
+import importlib.util
+import os
 import random
 import re
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from pathlib import Path
+from types import CodeType, ModuleType
+from unittest import mock
 
+import disclosure
 from disclosure import CHUNK, MAX_TOKEN, DisclosureError, DisclosureIndex, RawScanner, build_index
 
 # Words whose lowered form is longer than the word, or holds a mark that is no letter.
@@ -186,6 +196,255 @@ class DisclosureTests(unittest.TestCase):
         (workspaces / "example").symlink_to(destination, target_is_directory=True)
         with self.assertRaisesRegex(DisclosureError, "linked-context"):
             build_index(self.root)
+
+
+class KeptIndexTests(unittest.TestCase):
+    """The index a call keeps for the next one must be the index that call would build from nothing."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve() / "context"
+        self.local = self.root / "local"
+        self.local.mkdir(parents=True)
+        self.kept = self.local / "disclosure-index.json"
+        self.rng = random.Random(1218)
+        for name in ("brief.md", "projects/plan.md", "meetings/monday.md"):
+            self.note(name)
+        self.entries = [self.words(), self.words()]
+
+    def words(self) -> str:
+        return " ".join("".join(self.rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(self.rng.randint(4, 9))) for _ in range(60))
+
+    def note(self, name: str) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(self.words())
+        return path
+
+    def through_the_copy(self, **sources: list[Path]) -> DisclosureIndex:
+        """The index a call gets with a kept copy at hand, checked against one built from nothing."""
+        index = build_index(self.root, self.entries, cache=self.kept, **sources)
+        fresh = build_index(self.root, self.entries, **sources)
+        self.assertEqual((index.words, index.files), (fresh.words, fresh.files))
+        return index
+
+    def reads_nothing(self, **sources: list[Path]) -> DisclosureIndex:
+        """A call that has to take the kept copy: it fails if it reads one source for its words."""
+        with mock.patch("disclosure.RawScanner", side_effect=AssertionError("A source was read again.")):
+            return build_index(self.root, self.entries, cache=self.kept, **sources)
+
+    def scanner_at(self, path: Path, code: CodeType | None = None) -> ModuleType:
+        """A scanner of its own, loaded from `path`. Given `code`, it runs that, whatever the file holds by then."""
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        scanner = importlib.util.module_from_spec(spec)
+        if code is None:
+            spec.loader.exec_module(scanner)
+        else:
+            exec(code, scanner.__dict__)
+        return scanner
+
+    def scanner_from_before(self, path: Path, on_disk_by_now: str) -> ModuleType:
+        """A scanner that loaded its code and then found another file in its place, as a call does when an update lands."""
+        loaded = compile(Path(disclosure.__file__).read_text(), path, "exec")
+        path.write_text(on_disk_by_now)
+        return self.scanner_at(path, loaded)
+
+    def test_the_kept_index_is_the_index_built_from_nothing_after_every_change(self) -> None:
+        brief = self.root / "brief.md"
+
+        def edit_keeping_size_and_time() -> None:
+            before = brief.stat()
+            brief.write_text(brief.read_text()[::-1])
+            os.utime(brief, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        changes: dict[str, Callable[[], object]] = {
+            "nothing": lambda: None,
+            "a note edited": lambda: self.note("brief.md"),
+            "a note edited, its size and time kept": edit_keeping_size_and_time,
+            "a note added": lambda: self.note("customers/new.md"),
+            "a note removed": (self.root / "projects/plan.md").unlink,
+            "a note renamed": lambda: brief.rename(self.root / "renamed.md"),
+            "a note emptied": lambda: (self.root / "meetings/monday.md").write_bytes(b""),
+            "an entry saved": lambda: self.entries.append(self.words()),
+            "an entry forgotten": lambda: self.entries.pop(0),
+        }
+        seen = set()
+        for label, change in changes.items():
+            with self.subTest(change=label):
+                change()
+                index = self.through_the_copy()
+                again = self.reads_nothing()
+                self.assertEqual((again.words, again.files), (index.words, index.files))
+                seen.add((frozenset(index.words), frozenset(index.files)))
+        # Every step but the rename gives another index, so the comparisons above had something to miss.
+        self.assertEqual(len(seen), len(changes) - 1)
+
+    def test_a_copy_kept_for_other_sources_is_not_used(self) -> None:
+        self.through_the_copy()
+        older = self.kept.read_bytes()
+        self.note("brief.md")
+        self.through_the_copy()
+        # Whole and well formed, and made from a note that has changed since.
+        self.kept.write_bytes(older)
+        self.through_the_copy()
+        self.reads_nothing()
+
+    def test_a_damaged_copy_is_built_again(self) -> None:
+        self.through_the_copy()
+        whole = self.kept.read_bytes()
+        rng = random.Random(600)
+        damaged = {"empty": b"", "cut short": whole[:len(whole) // 2], "made of something else": b"made-up\n{}",
+                   "its first line joined to the rest": whole.replace(b"\n", b" ")}
+        for _ in range(40):
+            place = rng.randrange(len(whole))
+            damaged[f"one bit changed at {place}"] = whole[:place] + bytes([whole[place] ^ 1 << rng.randrange(8)]) + whole[place + 1:]
+        for label, data in damaged.items():
+            with self.subTest(damage=label):
+                self.kept.write_bytes(data)
+                self.through_the_copy()
+                self.reads_nothing()
+
+    def test_a_copy_that_cannot_be_opened_is_built_again(self) -> None:
+        self.through_the_copy()
+        elsewhere = self.root.parent / "elsewhere.json"
+        self.kept.rename(elsewhere)
+        whole = elsewhere.read_bytes()
+        # A link to a whole copy is not followed, and what it points at is left alone.
+        self.kept.symlink_to(elsewhere)
+        with mock.patch("disclosure.RawScanner", side_effect=AssertionError("A source was read again.")), self.assertRaises(AssertionError):
+            build_index(self.root, self.entries, cache=self.kept)
+        self.through_the_copy()
+        self.assertFalse(self.kept.is_symlink())
+        self.assertEqual(elsewhere.read_bytes(), whole)
+        self.kept.chmod(0o000)
+        self.through_the_copy()
+        self.reads_nothing()
+
+    def test_an_index_that_cannot_be_kept_is_still_whole(self) -> None:
+        fresh = build_index(self.root, self.entries)
+        # A folder stands where the copy goes, then the copy's own folder is missing.
+        self.kept.mkdir()
+        for place in (self.kept, self.root / "missing" / "disclosure-index.json"):
+            with self.subTest(place=place.parent.name):
+                index = build_index(self.root, self.entries, cache=place)
+                self.assertEqual((index.words, index.files), (fresh.words, fresh.files))
+        self.assertEqual(list(self.local.iterdir()), [self.kept])
+        self.assertFalse((self.root / "missing").exists())
+
+    def test_the_copy_is_readable_by_its_owner_alone_and_nothing_else_is_left(self) -> None:
+        self.through_the_copy()
+        self.note("brief.md")
+        self.through_the_copy()
+        self.assertEqual(self.kept.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.local.iterdir()), [self.kept])
+
+    def test_a_copy_left_half_written_is_removed_by_a_later_call(self) -> None:
+        # Each call here dies between writing its copy and putting it in place, as one the client cuts off does.
+        dies = ("import os, signal, sys\nfrom pathlib import Path\nimport disclosure\n"
+                "os.replace = lambda *_: os.kill(os.getpid(), signal.SIGKILL)\n"
+                "disclosure.build_index(Path(sys.argv[1]), cache=Path(sys.argv[2]))\n")
+        for _ in range(2):
+            done = subprocess.run([sys.executable, "-c", dies, str(self.root), str(self.kept)], cwd=Path(disclosure.__file__).parent)
+            self.assertEqual(done.returncode, -signal.SIGKILL)
+        old, new = self.local.iterdir()
+        long_ago = time.time() - 3600
+        os.utime(old, (long_ago, long_ago))
+        self.through_the_copy()
+        # The newer one may belong to a call that is still writing it.
+        self.assertEqual(sorted(self.local.iterdir()), sorted([self.kept, new]))
+        self.reads_nothing()
+
+    def test_the_copy_is_no_source_where_a_privacy_root_holds_it(self) -> None:
+        without = build_index(self.root, self.entries, private_roots=[self.local])
+        # A copy some call is still writing, with words enough to count if it were read as a note.
+        (self.local / f".{self.kept.name}.made-up").write_text(self.words())
+        first = build_index(self.root, self.entries, private_roots=[self.local], cache=self.kept)
+        again = self.reads_nothing(private_roots=[self.local])
+        self.assertEqual((first.words, first.files), (without.words, without.files))
+        self.assertEqual((again.words, again.files), (without.words, without.files))
+
+    def test_a_note_that_changes_while_the_index_is_built_is_kept_as_it_was_read(self) -> None:
+        plan = self.root / "projects/plan.md"
+        before, during = plan.read_text(), self.words()
+        scanner = disclosure.RawScanner
+
+        def edit_then_read(*arguments: object, **more: object) -> RawScanner:
+            # The first note is about to be read. This one comes later, so it is read as edited.
+            plan.write_text(during)
+            return scanner(*arguments, **more)
+
+        with mock.patch("disclosure.RawScanner", side_effect=edit_then_read):
+            build_index(self.root, self.entries, cache=self.kept)
+        # The copy just kept holds the note as edited, so it must not pass for the index of the note put back.
+        plan.write_text(before)
+        self.through_the_copy()
+
+    def test_every_check_on_the_sources_runs_with_a_copy_kept(self) -> None:
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        brief = self.root / "brief.md"
+        self.through_the_copy()
+        # The note's words are the same wherever it really is, so only the check on its path can refuse.
+        brief.rename(outside / "brief.md")
+        brief.symlink_to(outside / "brief.md")
+        with self.assertRaisesRegex(DisclosureError, "linked-file"):
+            build_index(self.root, self.entries, cache=self.kept)
+        brief.unlink()
+        (outside / "brief.md").rename(brief)
+        self.reads_nothing()
+        (self.root / "workspaces").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(DisclosureError, "linked-context"):
+            build_index(self.root, self.entries, cache=self.kept)
+        (self.root / "workspaces").unlink()
+        with self.assertRaisesRegex(DisclosureError, "invalid-private-root"):
+            build_index(self.root, self.entries, private_roots=[self.root / "missing"], cache=self.kept)
+        with self.assertRaisesRegex(DisclosureError, "nonregular-file"):
+            build_index(self.root, self.entries, source_files=[outside], cache=self.kept)
+
+    def test_a_changed_scanner_or_another_python_builds_again(self) -> None:
+        self.through_the_copy()
+        source = Path(disclosure.__file__).read_text()
+        for label, text, takes_the_copy in (("same", source, True), ("changed", source + "\n# One more line.\n", False)):
+            with self.subTest(scanner=label):
+                path = Path(self.temporary.name) / f"scanner_{label}.py"
+                path.write_text(text)
+                scanner = self.scanner_at(path)
+                with mock.patch.object(scanner, "RawScanner", side_effect=AssertionError("A source was read again.")):
+                    if takes_the_copy:
+                        scanner.build_index(self.root, self.entries, cache=self.kept)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            scanner.build_index(self.root, self.entries, cache=self.kept)
+        with mock.patch.object(sys, "version", "0.0 (made-up)"), self.assertRaises(AssertionError):
+            self.reads_nothing()
+        self.reads_nothing()
+
+    def test_an_update_never_takes_the_copy_of_a_call_that_loaded_the_scanner_before_it(self) -> None:
+        path = Path(self.temporary.name) / "scanner_updated.py"
+        updated_text = Path(disclosure.__file__).read_text() + "\nWINDOW += 1\n"
+        self.scanner_from_before(path, updated_text).build_index(self.root, self.entries, cache=self.kept)
+        updated = self.scanner_at(path)
+        index = updated.build_index(self.root, self.entries, cache=self.kept)
+        fresh = updated.build_index(self.root, self.entries)
+        self.assertEqual((index.words, index.files), (fresh.words, fresh.files))
+        # The update finds other runs of words, so an index from before it had something to get wrong.
+        self.assertNotEqual(fresh.words, build_index(self.root, self.entries).words)
+
+    def test_a_call_that_finds_its_scanner_half_written_still_gets_the_whole_index(self) -> None:
+        scanner = self.scanner_from_before(Path(self.temporary.name) / "scanner_half.py", "def half(")
+        index = scanner.build_index(self.root, self.entries, cache=self.kept)
+        fresh = build_index(self.root, self.entries)
+        self.assertEqual((index.words, index.files), (fresh.words, fresh.files))
+
+    def test_calls_that_build_at_once_each_get_the_whole_index(self) -> None:
+        fresh = build_index(self.root, self.entries)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            built = list(pool.map(lambda _: build_index(self.root, self.entries, cache=self.kept), range(24)))
+        for index in built:
+            self.assertEqual((index.words, index.files), (fresh.words, fresh.files))
+        self.reads_nothing()
+        self.assertEqual(list(self.local.iterdir()), [self.kept])
 
 
 if __name__ == "__main__":

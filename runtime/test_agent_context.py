@@ -353,6 +353,32 @@ class WorkflowTests(unittest.TestCase):
         upload = self.event("PreToolUse", tool_name="upload", tool_input={"path": str(note)})
         self.assertIn("private-context", hook(self.store, self.settings_path, upload, "codex"))
 
+    def test_the_guard_keeps_its_index_between_calls_and_follows_every_change(self) -> None:
+        words = " ".join(f"keptline{number:03d}" for number in range(26))
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+
+        def refused() -> bool:
+            return "private-context" in hook(self.store, self.settings_path, send, "codex")
+
+        self.assertFalse(refused())
+        kept = self.store.local / "disclosure-index.json"
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
+        note = self.store.root / "note.md"
+        note.write_text(words)
+        self.assertTrue(refused())
+        note.unlink()
+        self.assertFalse(refused())
+        run_id = self.start("I prefer " + words)
+        self.store.remember(Memory(key="made-up", kind="preference", scope="personal", text="Keep the made-up words.",
+                                   evidence="I prefer " + words, source=f"session:{run_id}", run_id=run_id))
+        self.assertTrue(refused())
+        self.store.forget("personal", "made-up")
+        self.assertFalse(refused())
+        # With nothing changed, the next call takes the kept index and reads no source for its words.
+        with patch("disclosure.RawScanner.feed", side_effect=AssertionError("A source was read again.")) as read:
+            self.assertEqual(hook(self.store, self.settings_path, self.event("PreToolUse", tool_name="upload", tool_input={}), "codex"), "")
+        read.assert_not_called()
+
     def test_a_guard_that_runs_out_of_time_refuses_the_call(self) -> None:
         commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})
         # Whatever the guard does once its time is up, the refusal stays the only answer.

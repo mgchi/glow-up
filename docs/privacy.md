@@ -82,8 +82,16 @@ call's own text is read the same way. The slowest text known, a key word and
 seconds there, so on a slower or busier computer that call runs unchecked
 too.
 
-The guard reads your private context on every call. If every commit is
-refused for time, that context is too large to read in time: narrow
+The guard checks your private context on every call. It looks at every
+private file and saved entry each time, and reads them for their words again
+only after one has changed. Between changes it keeps what it found in
+`<context-root>/local/disclosure-index.json`: a SHA-256 value for each run of
+private words and each private file, and none of their text. The file is
+about ten times the size of the private text. Your account alone can read it.
+It is as protected as the database beside it: whoever can write to that
+folder can change either. A copy that is damaged, or was made from other
+files, by other guard code or under another Python, is built again. If every
+commit is refused for time, that context is too large to read in time: narrow
 `privacy_roots`. On a busy computer a slow start counts against the 7 seconds
 too, and the refusal itself can come a second or so late. The limit leaves 3
 seconds for that. A guard that has not started at all by the hook's own limit
