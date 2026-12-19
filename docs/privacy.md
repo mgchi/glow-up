@@ -95,11 +95,14 @@ What it found is kept beside the settings file, in
 `~/.config/agent-context/settings.json.index/disclosure-index.json`: a SHA-256
 value for each run of private words and each private file, and none of their
 text. For ordinary prose the file is six to eleven times the size of the
-private text. The guard makes the folder and the file so that your account
-alone can read them. A copy that is damaged, or was made from other files, by
-other guard code or under another Python, is built again. When the guard
-cannot keep a copy, it finds the words on every call, as it does where the
-settings folder is reached through a link.
+private text. A call that uses it holds more memory than one that finds the
+words: 94 MB where release 0.3.4 held 86 on 0.5 MB of made-up prose, 570 MB
+where it held 283 on 10 MB, and 2.5 GB where it held 1.4 on 56 MB, the middle
+of five runs each and of ten for release 0.3.4. The guard makes the folder and
+the file so that your account alone can read them. A copy that is damaged, or
+was made from other files, by other guard code or under another Python, is
+built again. When the guard cannot keep a copy, it finds the words on every
+call, as it does where the settings folder is reached through a link.
 
 The index lies outside your context root, so a backup or a sync of your notes
 leaves it behind, and another installation whose privacy root holds your
