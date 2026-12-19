@@ -760,13 +760,13 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("guard-time-limit", json.loads(printed)["hookSpecificOutput"]["permissionDecisionReason"])
 
     def alarm_behind_the_timer(self, written: str) -> str:
-        """Setup for a hook process that one long match holds, the alarm late, and the timer's thread writing as given."""
+        """Setup for a hook process that one long match holds, with the alarm late and each write of an answer going as given."""
         return "\n".join((
-            LONG_MATCH, "import builtins, threading", "lead, arm = threading.current_thread(), signal.setitimer",
+            LONG_MATCH, "import builtins", "arm = signal.setitimer",
             # The alarm goes off inside the match, and its handler first lets the thread run, which has waited since the limit.
             "signal.setitimer = lambda which, seconds, *more: arm(which, seconds and seconds + 0.3, *more)",
-            "def write(*values, **options):", "    if threading.current_thread() is not lead:", f"        {written}",
-            "    builtins.print(*values, **options)", "agent_context.print = write"))
+            "def write(*values, **options):", f"    {written}", "    builtins.print(*values, **options)",
+            "agent_context.print = write"))
 
     def test_a_refusal_the_timer_is_writing_ends_the_hook_under_one_long_pattern_match(self) -> None:
         commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})
