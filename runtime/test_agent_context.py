@@ -21,6 +21,8 @@ from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
+import agent_context
+import disclosure
 from context_store import Capture, Cooldown, LocalAdapter, Memory, Project, Settings, Store, atomic_text, digest, load_settings, lock, save_model
 from agent_context import (
     CONTINUATION, GUARD_SECONDS, OUT_OF_TIME, VERSION, Advice, CheckpointInput, HookInput, LocalCompletion, MemoryDraft, PhaseResult, UnknownRun, runs_hook,
@@ -43,7 +45,7 @@ class WorkflowTests(unittest.TestCase):
         self.cwd = self.root / "project"
         self.cwd.mkdir()
         self.store = Store(Settings(context_root=self.root / "context", providers=self.providers, max_runs=1,
-                                   projects=[Project(slug="example", roots=[self.cwd])]))
+                                   projects=[Project(slug="example", roots=[self.cwd])]), self.settings_path)
         self.spawn = patch("agent_context.spawn_worker")
         self.spawner = self.spawn.start()
         self.addCleanup(self.spawn.stop)
@@ -361,8 +363,8 @@ class WorkflowTests(unittest.TestCase):
             return "private-context" in hook(self.store, self.settings_path, send, "codex")
 
         self.assertFalse(refused())
-        kept = self.store.local / "disclosure-index.json"
-        self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
+        kept = self.settings_path.with_name("settings.json.index") / "disclosure-index.json"
+        self.assertEqual((kept.stat().st_mode & 0o777, kept.parent.stat().st_mode & 0o777), (0o600, 0o700))
         note = self.store.root / "note.md"
         note.write_text(words)
         self.assertTrue(refused())
@@ -378,6 +380,143 @@ class WorkflowTests(unittest.TestCase):
         with patch("disclosure.RawScanner.feed", side_effect=AssertionError("A source was read again.")) as read:
             self.assertEqual(hook(self.store, self.settings_path, self.event("PreToolUse", tool_name="upload", tool_input={}), "codex"), "")
         read.assert_not_called()
+        # The index is about this installation, so it lies beside the settings. In the context root another guard,
+        # a backup or a sync would take it for a private file many times the size of the notes.
+        self.assertEqual([path for path in self.store.root.rglob("*") if "disclosure-index" in path.name], [])
+        # It holds a value for each run of private words, so a call that sends a file of its folder is refused
+        # as one that sends a note is.
+        for sent in (kept, kept.with_name(f".{kept.name}.abcd1234")):
+            upload = self.event("PreToolUse", tool_name="upload", tool_input={"path": str(sent)})
+            self.assertIn("private-path-egress", hook(self.store, self.settings_path, upload, "codex"))
+
+    def test_a_store_opened_without_its_settings_file_keeps_no_index(self) -> None:
+        words = " ".join(f"nowhere{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        for _ in range(2):
+            self.assertIn("private-context", hook(Store(self.store.settings), self.settings_path, send, "codex"))
+        self.assertEqual([path for path in self.root.rglob("*") if "disclosure-index" in path.name], [])
+
+    def test_a_link_or_a_file_where_the_index_folder_goes_costs_only_the_kept_index(self) -> None:
+        words = " ".join(f"linkedfolder{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        folder, elsewhere = self.store.kept_index.parent, self.root / "elsewhere"
+        elsewhere.mkdir()
+        in_its_place = {"a link to another folder": lambda: folder.symlink_to(elsewhere, target_is_directory=True),
+                        "a file": lambda: folder.write_text("made-up")}
+        for label, put in in_its_place.items():
+            with self.subTest(label):
+                put()
+                # The guard checks each call all the same. It builds its index every time and writes through nothing.
+                for _ in range(2):
+                    self.assertIn("private-context", hook(self.store, self.settings_path, send, "codex"))
+                self.assertEqual(list(elsewhere.iterdir()), [])
+                self.assertTrue(folder.is_symlink() or folder.read_text() == "made-up")
+                folder.unlink()
+
+    def test_a_hook_gives_its_answer_before_it_keeps_the_index_it_built(self) -> None:
+        words = " ".join(f"answerfirst{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        self.store.settings.projects[0].advisers = False
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        prompt = self.event("UserPromptSubmit", prompt="Describe the project.")
+        # The stop ends the turn the prompt began, and its final answer holds the note, so the reminder is what it says.
+        stop = self.event("Stop", last_assistant_message=words)
+        kept = self.store.kept_index
+        keep, out_by_then = disclosure.keep, []
+
+        def note_what_is_out(*arguments: object, **more: object) -> None:
+            out_by_then.append(sys.stdout.getvalue().strip())
+            keep(*arguments, **more)
+
+        for label, event, expected in (("a tool call", send, "private-context"), ("a prompt", prompt, "additionalContext"),
+                                       ("a stop", stop, "restate the complete final answer")):
+            with self.subTest(label), patch("disclosure.keep", side_effect=note_what_is_out):
+                kept.unlink(missing_ok=True)
+                out_by_then.clear()
+                answer = self.hook_command(event)
+                self.assertIn(expected, answer)
+                # Keeping the index takes time the client waits through, so the whole answer is out before it starts.
+                self.assertEqual(out_by_then, [answer])
+                self.assertTrue(kept.exists())
+
+    def test_a_hooks_answer_reaches_the_client_while_the_index_is_still_being_kept(self) -> None:
+        words = " ".join(f"outfirst{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        save_model(self.settings_path, self.store.settings)
+        released = self.root / "released"
+        # The copy stands in for one on a slow disk: it ends once this test has read the answer, and gives up after five seconds.
+        program = ("import os\nimport time\nfrom pathlib import Path\nimport agent_context\nimport disclosure\n"
+                   "def held(*_):\n"
+                   "    give_up = time.monotonic() + 5\n"
+                   f"    while not Path({str(released)!r}).exists():\n"
+                   "        if time.monotonic() > give_up:\n"
+                   "            os._exit(7)\n"
+                   "        time.sleep(0.01)\n"
+                   "disclosure.keep = held\n"
+                   "raise SystemExit(agent_context.main())")
+        command = [sys.executable, "-B", "-c", program, "--settings", str(self.settings_path), "hook", "--client", "claude"]
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=Path(__file__).parent) as running:
+            running.stdin.write(send.model_dump_json())
+            running.stdin.close()
+            answer = running.stdout.readline()
+            released.touch()
+        self.assertIn("private-context", answer)
+        self.assertEqual(running.returncode, 0)
+
+    def test_a_hook_short_of_time_answers_and_leaves_the_index_unkept(self) -> None:
+        words = " ".join(f"shortoftime{number:03d}" for number in range(26))
+        note = self.store.root / "note.md"
+        note.write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        kept = self.store.kept_index
+        checks = agent_context.hook
+
+        def answered_after(seconds: float) -> str:
+            def long_check(*arguments: object) -> str:
+                said = checks(*arguments)
+                # A stand-in for a check that took this long: the guard's time counts from the start of the hook.
+                agent_context.STARTED -= seconds
+                return said
+
+            # A timer that outlived the hook would end this process, so the end is stood in for here.
+            with patch("agent_context.hook", side_effect=long_check), patch("agent_context.os._exit"):
+                return self.hook_command(send)
+
+        # The guard's limit has passed, then a fifth of a second of it is left: a copy has half a second at least,
+        # so neither hook starts one.
+        for spent in (10.0, agent_context.GUARD_SECONDS - 0.2):
+            with self.subTest(spent=spent):
+                self.assertIn("private-context", answered_after(spent))
+                self.assertEqual(list(kept.parent.iterdir()), [])
+        # With half the guard's time left the index is kept.
+        self.assertIn("private-context", answered_after(agent_context.GUARD_SECONDS / 2))
+        self.assertEqual(list(kept.parent.iterdir()), [kept])
+        self.assertIn("private-context", self.hook_command(send))
+        self.assertTrue(kept.exists())
+        # The note changes under its size and time, so only a read of it shows the copy is stale. A hook out of
+        # time removes that copy and keeps none: left in place, it would cost every later call the same read.
+        before = note.stat()
+        note.write_text(words[::-1])
+        os.utime(note, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(answered_after(10.0), "")
+        self.assertEqual(list(kept.parent.iterdir()), [])
+
+    def test_a_copy_the_disk_holds_up_ends_with_the_guards_time_and_the_answer_stays(self) -> None:
+        words = " ".join(f"heldup{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        # The copy stands in for one a disk holds up: it goes on until the process would have ended. Left alone it
+        # gives up after 3.5 seconds, so an end set for much later than the guard's 2 is never seen.
+        stalled, end, ended = self.stall(longest=3.5)
+        with patch("agent_context.GUARD_SECONDS", 2.0), patch("disclosure.KEEP_LEAST", 0.01), \
+                patch("disclosure.keep", side_effect=stalled), patch("agent_context.os._exit", side_effect=end):
+            answer = self.hook_command(send)
+        # A client that waits ten seconds for the hook would drop this answer with a copy still being written.
+        self.assertIn("private-context", answer)
+        self.assertEqual(ended, [0])
 
     def test_a_guard_that_runs_out_of_time_refuses_the_call(self) -> None:
         commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})

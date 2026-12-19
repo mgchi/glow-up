@@ -9,11 +9,11 @@ import stat
 import sys
 import tempfile
 import time
-from collections.abc import Iterable
-from itertools import accumulate
+from collections.abc import Iterable, Iterator
+from itertools import accumulate, batched
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 WINDOW = 24
 CHUNK = 65536
@@ -86,6 +86,14 @@ def secret_matches(text: str) -> set[tuple[str, str]]:
             for category, pattern in PATTERNS.items() for match in pattern.finditer(text)}
 
 
+class Unkept(BaseModel):
+    """What keeps an index a call built: where it goes, the sources it was made from, and how long the build took."""
+    kept: Path
+    signature: str
+    key: str
+    seconds: float
+
+
 class DisclosureIndex(BaseModel):
     root: Path
     private_roots: list[Path] = Field(default_factory=list)
@@ -93,6 +101,9 @@ class DisclosureIndex(BaseModel):
     words: set[str] = Field(default_factory=set)
     files: set[str] = Field(default_factory=set)
     private_github_repositories: dict[str, str] = Field(default_factory=dict)
+    # Where this index is kept between calls. Its folder is private, as the sources are.
+    kept: Path | None = None
+    _unkept: Unkept | None = PrivateAttr(default=None)
 
     def scan(self, text: str) -> None:
         scanner = RawScanner(self)
@@ -178,8 +189,7 @@ class RawScanner:
 
 
 class KeptIndex(BaseModel):
-    """What an index found, kept for the next call. `key` names the sources it was found in."""
-    key: str
+    """What an index found, kept for the next call."""
     words: set[str]
     files: set[str]
 
@@ -188,8 +198,22 @@ def sources_key(digests: Iterable[str]) -> str:
     return digest_bytes('\n'.join([SCANNER, sys.version, *sorted(digests)]).encode())
 
 
+def sources_signature(files: list[Path], entries: list[str]) -> str | None:
+    """One value for the size and time of last change of every file, and the entries. None when a file cannot be read."""
+    found: list[str] = []
+    for path in files:
+        try:
+            source = path.stat()
+        except OSError:
+            # The build that follows says what is wrong with it, as it does with no index kept.
+            return None
+        found.append(f'{source.st_size} {source.st_mtime_ns}')
+    # An index holds what the files hold and no name, so a file renamed or moved leaves this value as it was.
+    return digest_bytes('\n'.join([SCANNER, sys.version, *sorted(found), *sorted(entries)]).encode())
+
+
 def runs_its_file() -> bool:
-    """Whether the code this call runs is the code its file makes. A copy is kept under that file's name."""
+    """Whether the code this call runs is the code its file makes. A copy is taken and kept under that file's name."""
     try:
         return compile(SOURCE, __file__, 'exec', dont_inherit=True) == LOADED
     except SyntaxError:
@@ -197,50 +221,142 @@ def runs_its_file() -> bool:
         return False
 
 
+def half_written_name(name: str, kept: Path) -> bool:
+    """Whether a name is one `keep` gives a copy before it puts it in place."""
+    start = f'.{kept.name}.'
+    # mkstemp ends a name in eight of these characters, so a file of the user's is not taken for a copy.
+    return name.startswith(start) and re.fullmatch('[a-z0-9_]{8}', name[len(start):]) is not None
+
+
 def half_written(kept: Path) -> list[Path]:
     """Copies of the kept index that a call wrote and never put in place."""
     try:
-        return [path for path in kept.parent.iterdir() if path.name.startswith(f'.{kept.name}.')]
+        return [path for path in kept.parent.iterdir() if half_written_name(path.name, kept)]
     except OSError:
         return []
 
 
-def read_kept(kept: Path, key: str) -> KeptIndex | None:
+def kept_or_half_written(path: Path, kept: Path) -> bool:
+    """Whether a source is the kept index or a half-written copy of it, however a privacy root spells their folder."""
+    try:
+        if path.name == kept.name or half_written_name(path.name, kept):
+            return os.path.samestat(path.parent.stat(), kept.parent.stat())
+        # A volume that folds case keeps the spelling a name was first given there.
+        return path.name.casefold() == kept.name.casefold() and os.path.samefile(path, kept)
+    except OSError:
+        return False
+
+
+# To a guard every SHA-256 value is one long word, so a kept index in digits, read as a private file, would add
+# an index of its own size. Each digit of its values and each letter of its two field names is written as a mark.
+WRITTEN, MARKED = b'0123456789abcdefilorsw', b"!#$%&'()*+-./;<>?@^`|~"
+TO_MARKS, FROM_MARKS = bytes.maketrans(WRITTEN, MARKED), bytes.maketrans(MARKED, WRITTEN)
+
+
+def in_marks(text: str) -> bytes:
+    return text.encode().translate(TO_MARKS)
+
+
+def check_line(head: bytes, body: bytes) -> bytes:
+    """The first line of a kept index: a SHA-256 value of the two lines and the index after it, as the file holds them."""
+    check = hashlib.sha256(head)
+    check.update(body)
+    return in_marks(f'{check.hexdigest()}\n')
+
+
+def kept_for(kept: Path, signature: str) -> bool:
+    """Whether the kept index was made from sources of these sizes and times."""
+    try:
+        regular(kept)
+        with kept.open('rb') as source:
+            source.readline(100)
+            return source.readline(100) == in_marks(f'{signature}\n')
+    except (OSError, ValueError):
+        return False
+
+
+def read_kept(kept: Path, signature: str, key: str) -> KeptIndex | None:
     """The kept index, if it is whole and was found in these sources. Anything else is built again."""
     try:
         regular(kept)
-        check, _, body = kept.read_bytes().partition(b'\n')
-        if check != digest_bytes(body).encode():
+        with kept.open('rb') as source:
+            check, head = source.readline(100), source.readline(100) + source.readline(100)
+            # A copy kept for other sources is turned down here, before the rest of it is read.
+            if head != in_marks(f'{signature}\n{key}\n'):
+                return None
+            body = source.read()
+        if check != check_line(head, body):
             return None
-        index = KeptIndex.model_validate_json(body)
+        return KeptIndex.model_validate_json(body.translate(FROM_MARKS))
     except (OSError, ValueError):
         return None
-    return index if index.key == key else None
 
 
-def keep(kept: Path, index: KeptIndex) -> None:
-    body = index.model_dump_json().encode()
+def in_parts(index: DisclosureIndex) -> Iterator[bytes]:
+    """The two sets of an index as its kept file holds them, a part at a time: a call out of time stops between two."""
+    for opening, values in (('{"words":[', index.words), ('],"files":[', index.files)):
+        yield in_marks(opening)
+        for number, part in enumerate(batched(values, 4096)):
+            yield in_marks((',"' if number else '"') + '","'.join(part) + '"')
+    yield in_marks(']}')
+
+
+def keep(kept: Path, signature: str, key: str, index: DisclosureIndex, until: float | None = None) -> None:
+    """Put the index in place for the next call. Past `until` the copy is dropped, and the one in place stays."""
+    head = in_marks(f'{signature}\n{key}\n')
     handle, temporary = tempfile.mkstemp(prefix=f'.{kept.name}.', dir=kept.parent)
     try:
         with os.fdopen(handle, 'wb') as target:
-            target.write(digest_bytes(body).encode() + b'\n' + body)
+            check = hashlib.sha256(head)
+            # The first line checks all that follows it, so its place is held until the rest is written.
+            target.write(in_marks('0' * 64 + '\n') + head)
+            for part in in_parts(index):
+                if until is not None and time.monotonic() > until:
+                    return
+                check.update(part)
+                target.write(part)
+            target.seek(0)
+            target.write(in_marks(f'{check.hexdigest()}\n'))
         os.replace(temporary, kept)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
+
+
+# Keeping an index took a tenth of the time building it did, on 10 and on 40 MB of prose. A call with a limit
+# gives it a quarter, and half a second at least, so a slow disk costs that call no more than this.
+KEEP_SHARE, KEEP_LEAST = 0.25, 0.5
+
+
+def keep_built(index: DisclosureIndex, until: float | None = None) -> None:
+    """Keep an index a call built, when that ends by `until`. One taken from the copy, or kept already, is left."""
+    unkept, index._unkept = index._unkept, None
+    if unkept is None:
+        return
+    by = None if until is None else time.monotonic() + max(KEEP_SHARE * unkept.seconds, KEEP_LEAST)
+    # The index is whole either way: a disk that is full or read-only costs the next call another build.
+    with contextlib.suppress(OSError):
+        # A copy that could not end by the limit is not started: it would be dropped half-written.
+        if by is None or by <= until:
+            keep(unkept.kept, unkept.signature, unkept.key, index, by)
     # A call cut off while it writes leaves its copy behind. One a minute old belongs to no call still running.
-    for leftover in half_written(kept):
-        if time.time() - leftover.stat().st_mtime > 60:
-            leftover.unlink()
+    with contextlib.suppress(OSError):
+        for leftover in half_written(unkept.kept):
+            if time.time() - leftover.stat().st_mtime > 60:
+                leftover.unlink()
 
 
 def build_index(root: Path, memories: Iterable[str] = (), *, source_files: Iterable[Path] = (),
                 private_roots: Iterable[Path] = (), context_dirs: Iterable[Path] = (),
-                cache: Path | None = None) -> DisclosureIndex:
-    """Every check on the sources runs on each call. With `cache`, their words are read again only after a change."""
+                cache: Path | None = None, keeps: bool = True) -> DisclosureIndex:
+    """Every check on the sources runs on each call. With `cache`, their words are read again only after a change.
+
+    With `keeps` off, an index built here is left for the caller to hand to `keep_built`.
+    """
+    started = time.monotonic()
     if linked(root):
         raise DisclosureError('linked-context')
-    index = DisclosureIndex(root=root.expanduser().resolve(), source_files=list(source_files), private_roots=list(private_roots))
+    index = DisclosureIndex(root=root.expanduser().resolve(), source_files=list(source_files), private_roots=list(private_roots), kept=cache)
     workspaces = root / 'workspaces'
     if linked(workspaces):
         raise DisclosureError('linked-context')
@@ -274,13 +390,22 @@ def build_index(root: Path, memories: Iterable[str] = (), *, source_files: Itera
     entries = [memory.encode() for memory in memories]
     if cache is not None:
         # Read as a source, the kept index would change its own key each time it is kept.
-        files -= {cache, *half_written(cache)}
-        found = read_kept(cache, sources_key([*(file_digest(path) for path in sorted(files)), *map(digest_bytes, entries)]))
+        files = {path for path in files if not kept_or_half_written(path, cache)}
+    # A call that loaded its code before an update runs the old scanner beside the new file. It takes no copy and keeps none.
+    kept = cache if cache is not None and runs_its_file() else None
+    ordered, digests = sorted(files), [digest_bytes(entry) for entry in entries]
+    signature = sources_signature(ordered, digests) if kept is not None else None
+    # Sources of other sizes or times made another index, so the build starts without a read of these.
+    if signature is not None and kept_for(kept, signature):
+        # The same sizes and times prove nothing: the kept index is taken once every source is read and holds the same.
+        found = read_kept(kept, signature, sources_key([*map(file_digest, ordered), *digests]))
         if found is not None:
             index.words, index.files = found.words, found.files
             return index
-    digests = [digest_bytes(entry) for entry in entries]
-    for path in sorted(files):
+        # Left in place, a copy turned down after that read would cost every later call the same read before its build.
+        with contextlib.suppress(OSError):
+            kept.unlink()
+    for path in ordered:
         regular(path)
         scanner = RawScanner(index, collecting=True)
         with path.open('rb') as source:
@@ -290,9 +415,9 @@ def build_index(root: Path, memories: Iterable[str] = (), *, source_files: Itera
         digests.append(scanner.hash.hexdigest())
     for entry in entries:
         RawScanner(index, collecting=True).feed(entry, final=True)
-    if cache is not None and runs_its_file():
-        # The key is made from the bytes just read, so a note that changed since the look above is kept as read.
-        # The index is whole either way: a disk that is full or read-only costs the next call another build.
-        with contextlib.suppress(OSError):
-            keep(cache, KeptIndex(key=sources_key(digests), words=index.words, files=index.files))
+    if signature is not None:
+        # The key is made from the bytes just read, so a note that changed since its size and time were taken is kept as read.
+        index._unkept = Unkept(kept=kept, signature=signature, key=sources_key(digests), seconds=time.monotonic() - started)
+        if keeps:
+            keep_built(index)
     return index

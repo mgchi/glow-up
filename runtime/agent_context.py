@@ -59,7 +59,7 @@ from refresh_context import prune_logs
 from operating_config import ConfigError, change_config, show_config
 from repository_evidence import selected_files
 from team_runtime import ADVISER_DEFAULTS, FOLLOW_DEFAULT, Outcome, Provider, invoke, resolve_provider
-from disclosure import DisclosureError, DisclosureIndex, RawScanner, build_index, regular
+from disclosure import DisclosureError, DisclosureIndex, RawScanner, build_index, keep_built, regular
 from tool_privacy import COMMANDS, denial, guard, installed_cli, sends, staged
 from instruction_copies import export_instruction_bundle
 import migrate_local
@@ -474,12 +474,26 @@ class HookInput(BaseModel):
     background_tasks: JsonValue = None
 
 
-def disclosure_index(store: Store) -> DisclosureIndex:
+def kept_index(store: Store) -> Path | None:
+    """Where the guard keeps its index. Nowhere for a store opened without its settings file, or through a link."""
+    kept = store.kept_index
+    if kept is None or linked_path(kept):
+        return None
+    # A folder that cannot be made keeps nothing: each call then builds the index, as with none kept.
+    with contextlib.suppress(OSError):
+        kept.parent.mkdir(mode=0o700, exist_ok=True)
+    return kept
+
+
+def disclosure_index(store: Store, unkept: list[DisclosureIndex] | None = None) -> DisclosureIndex:
+    """A hook passes `unkept`: an index built here goes there, for the hook to keep once its answer is out."""
     index = build_index(store.root, (item.text + "\n" + item.evidence for item in store.disclosure_memories()),
         source_files=[path for project in store.settings.projects for path in project.context_sources + project.topic_paths()],
         private_roots=[path for project in store.settings.projects for path in project.privacy_roots],
         context_dirs=[project.context_dir for project in store.settings.projects if project.context_dir],
-        cache=store.local / "disclosure-index.json")
+        cache=kept_index(store), keeps=unkept is None)
+    if unkept is not None:
+        unkept.append(index)
     index.private_github_repositories = {str(project.context_dir): project.private_github_repository
         for project in store.settings.projects if project.context_dir and project.private_github_repository}
     return index
@@ -566,13 +580,13 @@ def new_result(store: Store, run: Run, phase: Phase, signature: str) -> PhaseRes
 
 
 def begin(store: Store, settings_path: Path, cwd: Path, prompt: str, *,
-          client: str = "manual", session: str = "", turn: str = "") -> Receipt:
+          client: str = "manual", session: str = "", turn: str = "", unkept: list[DisclosureIndex] | None = None) -> Receipt:
     key = session_key(client, session or secrets.token_hex(12), cwd)
     packet = store.load(cwd, prompt)
     prompt_hash = digest(prompt)
     blocked = ""
     try:
-        disclosure_index(store).scan(prompt)
+        disclosure_index(store, unkept).scan(prompt)
     except DisclosureError as error:
         blocked = error.category
     with lock(store.local / "cleanup.lock"), lock(store.local / "sessions.lock"):
@@ -907,8 +921,9 @@ def evidence_text(paths: list[Path], disclosure: DisclosureIndex | None = None) 
     return "\n\n".join(sections)
 
 
-def screen_candidate(store: Store, run: Run, final: str, request: str | None) -> tuple[DisclosureIndex, str]:
-    disclosure = disclosure_index(store)
+def screen_candidate(store: Store, run: Run, final: str, request: str | None,
+                     unkept: list[DisclosureIndex] | None = None) -> tuple[DisclosureIndex, str]:
+    disclosure = disclosure_index(store, unkept)
     assessment = phase_state(store, run.run_id, "assessment", run.prompt_hash)
     if request is None and assessment and any(outcome.kind == "disclosure" for outcome in assessment.outcomes):
         raise DisclosureError("sanitized-request-required")
@@ -1269,12 +1284,12 @@ def limit_hook(answered: threading.Lock) -> Callable[[], None]:
     return lift
 
 
-def hook(store: Store, settings_path: Path, event: HookInput, client: str) -> str:
+def hook(store: Store, settings_path: Path, event: HookInput, client: str, unkept: list[DisclosureIndex] | None = None) -> str:
     # A subagent's turns do not count against the chat's cap, so only the main agent hands off.
     handing, prompt_id = client == "claude" and not event.agent_id, event.prompt_id or ""
     if event.hook_event_name == "PreToolUse":
         refusal = turn_handoff.before_tool(store, event.session_id, prompt_id, event.tool_name, event.tool_input) if handing else ""
-        return guard(disclosure_index(store), Path(event.cwd or os.getcwd()), event.tool_name, event.tool_input) or refusal
+        return guard(disclosure_index(store, unkept), Path(event.cwd or os.getcwd()), event.tool_name, event.tool_input) or refusal
     if os.environ.get("AGENT_CONTEXT_WORKER") == "1" or os.environ.get("AGENT_CONTEXT_REFRESH") == "1":
         return ""
     if handing and event.hook_event_name == "Stop":
@@ -1304,7 +1319,7 @@ def hook(store: Store, settings_path: Path, event: HookInput, client: str) -> st
         if event.prompt.startswith(CONTINUATION) and previous and previous.continued:
             return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext":
                 f"Continue existing run {previous.run_id}. This hook reminder is not a user statement and supplies no memory evidence."}})
-        result = begin(store, settings_path, cwd, event.prompt, client=client, session=event.session_id, turn=event.turn_id)
+        result = begin(store, settings_path, cwd, event.prompt, client=client, session=event.session_id, turn=event.turn_id, unkept=unkept)
         scope = result.packet.scope if result.packet else "personal"
         message = ""
         if client in CLIENT_NAMES and scope != "personal" and event.prompt.strip() and not event.prompt.startswith(CONTINUATION):
@@ -1337,7 +1352,7 @@ def hook(store: Store, settings_path: Path, event: HookInput, client: str) -> st
     if not run.providers and not store.preference_candidates(run.run_id) and not store.decision_candidates(run.run_id):
         note = "" if event.last_assistant_message else "The client supplied no final answer text to screen."
         try:
-            screen_candidate(store, run, event.last_assistant_message or "", None)
+            screen_candidate(store, run, event.last_assistant_message or "", None, unkept)
             checkpoint(store, run.run_id, CheckpointInput(note=note))
         except ValueError:
             pass  # The reminder lets the lead supply a sanitized candidate or a current checkpoint.
@@ -1520,16 +1535,16 @@ def main() -> int:
                 for note in trust.notes(codex_config):
                     print(note, file=sys.stderr)
             if options.project_command == 'add' and options.brief:
-                print(brief_status(Store(load_settings(options.settings)), options.settings, options.path))
+                print(brief_status(Store(load_settings(options.settings), options.settings), options.settings, options.path))
             else:
                 print(result.model_dump_json(indent=2))
             return 0
         if options.command == 'adviser':
             if options.adviser_command == 'stats':
-                print(adviser_stats(Store(load_settings(options.settings)), options.project).model_dump_json(indent=2))
+                print(adviser_stats(Store(load_settings(options.settings), options.settings), options.project).model_dump_json(indent=2))
                 return 0
             if options.adviser_command == 'test':
-                checks = check_advisers(Store(load_settings(options.settings)), options.name, options.project)
+                checks = check_advisers(Store(load_settings(options.settings), options.settings), options.name, options.project)
                 print(checks.model_dump_json(indent=2))
                 return 0 if all(check.ok for check in checks.checks) else 1
             if options.adviser_command == 'list':
@@ -1552,13 +1567,26 @@ def main() -> int:
                 # the hook's whole limit, since refusing every slow call would block one that only names a large file.
                 if event.hook_event_name != "PreToolUse" or not sends(event.tool_name, event.tool_input):
                     lift()
-                said = hook(Store(load_settings(options.settings)), options.settings, event, options.client)
+                unkept: list[DisclosureIndex] = []
+                said = hook(Store(load_settings(options.settings), options.settings), options.settings, event, options.client, unkept)
                 if answered.acquire(blocking=False) and said:
-                    print(said)
+                    print(said, flush=True)
+                # The client waits for the hook to end and cuts it off at its own limit, answer and all. So an index
+                # this call built is kept after the answer is out, and only when that ends within the guard's time.
+                until = STARTED + GUARD_SECONDS
+                left = until - time.monotonic()
+                if unkept and left > 0:
+                    # No clock is read while the disk holds up one write, so the process ends with the guard's time.
+                    ending = threading.Timer(left, os._exit, [0])
+                    ending.start()
+                    try:
+                        keep_built(unkept[-1], until)
+                    finally:
+                        ending.cancel()
                 return 0
             finally:
                 lift()
-        store = Store(load_settings(options.settings))
+        store = Store(load_settings(options.settings), options.settings)
         if options.command == 'adapter':
             return run_adapter(store, options.name, options.arguments, options.cwd)
         output: BaseModel | str

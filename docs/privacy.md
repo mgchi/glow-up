@@ -74,34 +74,123 @@ Any other call is not refused for time. The guard reads every file a call
 names, a program run by its full path included, and keeps reading until it
 answers or Claude Code cuts it off. So a call that names a file too large to
 read within the hook's limit runs unchecked: a video, a large program, a long
-log. On the Mac this was measured on, 20 MB of text took about 3 seconds to
-read. 30 MB of bytes that are not text took 5 to 6 seconds with the Mac idle
-and almost 9 with other work running, and 150 MB did not finish in 20. A
-call's own text is read the same way. The slowest text known, a key word and
-`=` repeated in unbroken runs up to the hook's input size, took 6 to 7.5
-seconds there, so on a slower or busier computer that call runs unchecked
-too.
+log. On the Mac this was measured on, with other work running, 20 MB of text
+took 2 to 5 seconds to read, 30 MB of bytes that are not text took 4.3 to
+5.3, and 150 MB took 23. A call's own text is read the same way. The slowest
+text known, a key word and `=` repeated in unbroken runs up to the hook's
+input size, took 6 to 9 seconds there, so on a slower or busier computer that
+call runs unchecked too.
 
-The guard checks your private context on every call. It looks at every
-private file and saved entry each time, and reads them for their words again
-only after one has changed. Between changes it keeps what it found in
-`<context-root>/local/disclosure-index.json`: a SHA-256 value for each run of
-private words and each private file, and none of their text. The file is
-about ten times the size of the private text. Your account alone can read it.
-It is as protected as the database beside it: whoever can write to that
-folder can change either. A copy that is damaged, or was made from other
-files, by other guard code or under another Python, is built again. If every
-commit is refused for time, that context is too large to read in time: narrow
-`privacy_roots`. On a busy computer a slow start counts against the 7 seconds
-too, and the refusal itself can come a second or so late. The limit leaves 3
-seconds for that. A guard that has not started at all by the hook's own limit
-cannot refuse, and Claude Code runs that call unchecked. Until the guard has
-read its input, nothing says whether the call is a commit. So a hook that has
-not read its input 7 seconds after it started prints this refusal whatever
-the call is. Telling what the call is takes a few hundredths of a second
-more, so a call read in the last moment before the 7 seconds can get the
-refusal too. Glow Up's prompt and session hooks run the same command, and one
-of them in that state prints it in place of its own answer.
+Bytes in a program can read as a key assignment. On that Mac two of the five
+Homebrew programs over 20 MB are refused with `credential-assignment` when a
+call runs them by their full path. Run such a program by its name.
+
+The guard checks your private context on every call. It reads every private
+file and saved entry each time. For prose, finding their words takes most of
+that time, so the guard keeps what it found and uses it again once it has read
+every file and found each one as it was. When a file's size or time of last
+change differs, or a saved entry does, the call finds the words again.
+
+What it found is kept beside the settings file, in
+`~/.config/agent-context/settings.json.index/disclosure-index.json`: a SHA-256
+value for each run of private words and each private file, and none of their
+text. For ordinary prose the file is six to eleven times the size of the
+private text. The guard makes the folder and the file so that your account
+alone can read them. A copy that is damaged, or was made from other files, by
+other guard code or under another Python, is built again. When the guard
+cannot keep a copy, it finds the words on every call, as it does where the
+settings folder is reached through a link.
+
+The index lies outside your context root, so a backup or a sync of your notes
+leaves it behind, and another installation whose privacy root holds your
+context root reads no index there. The guard treats the index's folder as
+private: a call that sends or copies a file out of it is refused with
+`private-path-egress`, as one that sends a note is.
+
+A hook gives its answer before it keeps the index. The client waits for a hook
+to end and drops the answer of one it cuts off, so keeping the index has
+limits: it gets a quarter of the time the reading took, half a second at
+least, and it has to end within 7 seconds of the hook's start. An index that
+cannot be kept in that time is not written, and the next call finds the words
+again. A hook whose write the disk holds up ends at those 7 seconds: a refusal
+it gave stays, a call it allowed runs, and a later call that builds the index
+removes the copy it left. On the Mac this was measured on, with other work
+running, hooks kept the index at 30 MB of made-up private prose and no longer
+at 42 MB. From there a hook takes about as long as it did in release 0.3.4,
+within 4 percent at 42, 56 and 66 MB, until a command that is not a hook keeps
+the index, as `glow-up privacy` does with no limit on its time. With the index
+kept, a hook ended in 0.9 seconds on 10 MB of that prose, 2.2 on 30 MB and 3.7
+on 56 MB, where release 0.3.4 took 1.8, 4.5 and 7.8: the middle of three runs
+each on 10 and 30 MB, and of five on 56 MB.
+
+The kept index saves time only while your private files stay as they are. A
+privacy root that holds a file changing with every call gets nothing from it:
+each call finds the words again and then keeps the index, which made a call up
+to a tenth longer there. Glow Up's own database is such a file under a client
+whose calls it counts, so leave `<context-root>/local` out of `privacy_roots`,
+yours and any other installation's.
+
+A file renamed or moved leaves the kept index good. A file saved again with
+the same words has a new time of last change, so the next call finds the words
+again. A file changed with its size and that time kept, as a sync tool can
+leave one, costs one call a second reading: the guard reads every file to
+learn that the index is stale, removes it, and reads them again for their
+words. On 56 MB that call took 9.0 seconds where release 0.3.4 took 7.8. On 66
+MB it took 10.6 where release 0.3.4 took 9.0. That is past the 10 seconds
+after which Claude Code cuts a hook off and runs the call unchecked. The
+second reading costs most where the files are many and small: on 50,000 files
+of about a hundred bytes that call took 7.6 seconds where release 0.3.4 took
+4.7. The call after it reads the files once.
+
+A call is refused when a private file is removed while the guard checks it, as
+a rule with `unreadable-file`. Run the call again.
+
+The guard does not stop a call that writes to the kept index. An agent, or
+anything else that can write to the settings folder, can put another index in
+its place, as it can change the settings file that says what the guard checks.
+A copy made to match your current files is used as it is, so private words it
+leaves out pass the guard until a private file or a saved entry next changes.
+Delete the folder to have the index built again. The index holds none of your
+words, so the guard knows it by its folder alone: a copy made elsewhere, or
+the folder spelled in another letter case on a volume that ignores case, is a
+file like any other to the guard.
+
+The folder is the guard's own. It writes over a file named
+`disclosure-index.json` there. On a volume that ignores letter case it writes
+over that name in any letter case, and the file keeps the spelling it had. It
+takes a file named `.disclosure-index.json.` and eight more lower-case
+letters, digits or underscores for a copy it was writing, and the next call
+that builds the index removes such a file once it is a minute old. Where a
+privacy root holds the settings folder, the guard reads neither the index nor
+such a copy as a private file.
+
+The kept index holds no letter and no digit: each one is written as a mark. So
+a guard of any release that reads a kept index as a private file finds no
+words in it, whatever the file is named: a backup of yours, or the index of
+another installation whose settings folder lies under your privacy root. It
+still counts as one private file, and reading it takes time. With 10 MB of
+made-up prose and such an index under the privacy root, a call that built the
+index took 2.7 seconds and the calls after it 0.9, and a guard still on
+release 0.3.4 took 2.4 on every call, where release 0.3.4 took 1.7 with no
+index there. Leave settings folders out of `privacy_roots`.
+
+A copy rewritten in letters and digits, as base64 or a hex dump, is a file of
+words to the guard. Made again each time the index changes, such a copy grows
+the index every round: on made-up notes a base64 copy more than tripled it
+each time. Keep such copies out of `privacy_roots`.
+
+If every commit is refused for time, that context is too large to read in
+time: narrow `privacy_roots`. On a busy computer a slow start counts against
+the 7 seconds too, and the refusal itself can come a second or so late. The
+limit leaves 3 seconds for that. A guard that has not started at all by the
+hook's own limit cannot refuse, and Claude Code runs that call unchecked.
+Until the guard has read its input, nothing says whether the call is a
+commit. So a hook that has not read its input 7 seconds after it started
+prints this refusal whatever the call is. Telling what the call is takes a
+few hundredths of a second more, so a call read in the last moment before the
+7 seconds can get the refusal too. Glow Up's prompt and session hooks run the
+same command, and one of them in that state prints it in place of its own
+answer.
 
 ### Your own files that repeat private text
 

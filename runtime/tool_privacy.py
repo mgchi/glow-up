@@ -125,7 +125,9 @@ def private(path: Path, index: DisclosureIndex) -> bool:
     resolved = path.resolve()
     return (resolved.is_relative_to(index.root.resolve())
             or resolved in {source.resolve() for source in index.source_files}
-            or any(resolved.is_relative_to(root.resolve()) for root in index.private_roots))
+            or any(resolved.is_relative_to(root.resolve()) for root in index.private_roots)
+            # The kept index holds a value for each run of private words, so its folder is private wherever it lies.
+            or (index.kept is not None and resolved.is_relative_to(index.kept.parent.resolve())))
 
 
 def shell_words(command: str) -> list[str]:

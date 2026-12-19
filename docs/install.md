@@ -93,10 +93,10 @@ The first command lists what would change and changes nothing. `--apply`:
 - Removes the two skills, their links, the refresh script, both commands and
   the runtime. A `project-context` skill you edited stays.
 
-It keeps your settings and backups under `~/.config/agent-context/`, your
-context folder with its notes and saved memory, the refresh folder, and the
-Codex settings that turn hooks on and trust your projects. Delete those by
-hand if you want them gone. Remove any schedule you set up for `refresh.sh`
+It keeps your settings, your backups and the guard's kept index under
+`~/.config/agent-context/`, your context folder with its notes and saved
+memory, the refresh folder, and the Codex settings that turn hooks on and
+trust your projects. Delete those by hand if you want them gone. Remove any schedule you set up for `refresh.sh`
 yourself.
 
 Restart your agent sessions afterward. If a run stops partway, fix what it

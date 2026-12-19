@@ -809,9 +809,12 @@ def persist_memories(connection: sqlite3.Connection, memories: list[Memory], max
 
 
 class Store:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, settings_path: Path | None = None) -> None:
         self.settings = settings
         self.root = settings.context_root.expanduser().resolve()
+        # The guard's index is about this installation, so it lies beside the settings. In the context root another
+        # guard, a backup or a sync would take it for a private file many times the size of the notes.
+        self.kept_index = settings_path.with_name(settings_path.name + ".index") / "disclosure-index.json" if settings_path else None
         self.local = self.root / "local"
         if linked_path(self.local):
             raise ValueError("Private context must be a real directory.")
