@@ -665,6 +665,18 @@ class WorkflowTests(unittest.TestCase):
         with patch("agent_context.keep_built", side_effect=RuntimeError("The copy failed.")) as keeping, patch("agent_context.os._exit"):
             self.assertIn("private-context", self.hook_command(send))
         keeping.assert_called_once()
+        self.no_timer_is_left()
+
+    def test_a_copy_kept_in_time_leaves_no_timer(self) -> None:
+        words = " ".join(f"keptintime{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        with patch("agent_context.os._exit"):
+            self.assertIn("private-context", self.hook_command(send))
+        self.assertTrue(self.store.kept_index.exists())
+        self.no_timer_is_left()
+
+    def no_timer_is_left(self) -> None:
         # A timer left running would end the process with its own code when the guard's time is up, whatever ran by then.
         for thread in threading.enumerate():
             if isinstance(thread, threading.Timer):
@@ -857,7 +869,9 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(runs_hook(arguments), timed)
 
     def test_help_and_the_registration_hint_name_the_command(self) -> None:
-        self.assertTrue(parser().format_usage().startswith("usage: glow-up "))
+        # A shell that asks every program for color gets the usage line in color codes.
+        with patch.dict(os.environ, {"PYTHON_COLORS": "0"}):
+            self.assertTrue(parser().format_usage().startswith("usage: glow-up "))
         self.assertIn("glow-up project add", brief_status(self.store, self.settings_path, self.root))
 
     def test_version_names_the_release_and_the_installed_commit(self) -> None:
