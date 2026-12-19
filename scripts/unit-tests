@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Run the unit tests under a folder and leave a file once every one of them has run and passed.
+
+A test can end the whole run early with exit code 0, so the file says what the exit code cannot.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        print("usage: unit-tests <folder> <file to leave>", file=sys.stderr)
+        return 2
+    folder, passed = sys.argv[1], Path(sys.argv[2])
+    # The tests find the arguments `python -m unittest` would leave them.
+    sys.argv = ["python -m unittest", "discover", "-s", folder, "-q"]
+    result = unittest.main(module=None, exit=False).result
+    if not result.wasSuccessful() or not result.testsRun:
+        return 1
+    passed.touch()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

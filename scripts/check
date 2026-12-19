@@ -20,14 +20,10 @@ fi
 
 echo 'Running unit tests...'
 for check_tests in runtime evals; do
-    if ! "$check_python" -m unittest discover -s "$check_tests" -q 2> "$check_directory/tests.log"; then
-        cat "$check_directory/tests.log" >&2
-        exit 1
-    fi
-    cat "$check_directory/tests.log" >&2
-    # A run that something ends early can leave with 0, so its closing line is looked for too.
-    if ! grep -q '^OK' "$check_directory/tests.log"; then
-        echo "The tests in $check_tests ended without their closing line."
+    "$check_python" scripts/unit-tests "$check_tests" "$check_directory/passed-$check_tests"
+    # A run that something ends early can leave with 0, so the file a whole run leaves is looked for too.
+    if [ ! -e "$check_directory/passed-$check_tests" ]; then
+        echo "The tests in $check_tests ended before the last of them had run."
         exit 1
     fi
 done
