@@ -103,12 +103,14 @@ settings folder is reached through a link.
 
 The index lies outside your context root, so a backup or a sync of your notes
 leaves it behind, and another installation whose privacy root holds your
-context root reads no index there. No call the guard checks may name the
-index's folder: a call that reads, writes, lists, sends or copies a file there
-is refused, as a rule with `private-path-egress`. A settings folder inside
-your context root or a privacy root is the exception: there a call may open,
-list or write a file of the index's folder as it may any private file, and
-still may not send or copy one.
+context root reads no index there. A call that gives a path in the index's
+folder is refused, whether it reads, writes, lists, sends or copies there, as
+a rule with `private-path-egress`. A settings folder inside your context root
+or a privacy root is the exception: there a call may open, list or write a
+file of the index's folder as it may any private file, and still may not send
+or copy one. A word of a call that holds the folder's name costs the guard a
+look at the disk: a call of 250,000 characters made of such words alone took
+2.6 seconds where release 0.3.4 took 1.5.
 
 A hook gives its answer before it keeps the index. The client waits for a hook
 to end and drops the answer of one it cuts off, so keeping the index has
@@ -120,11 +122,12 @@ it gave stays, a call it allowed runs, and a later call that builds the index
 removes the copy it left. On the Mac this was measured on, with other work
 running, hooks kept the index at 30 MB of made-up private prose and no longer
 at 42 MB. From there a hook takes about as long as it did in release 0.3.4,
-within 4 percent at 42, 56 and 66 MB, until a command that is not a hook keeps
+within 5 percent at 42, 56 and 66 MB, until a command that is not a hook keeps
 the index, as `glow-up privacy` does with no limit on its time. With the index
 kept, a hook ended in 0.9 seconds on 10 MB of that prose, 2.2 on 30 MB and 3.7
 on 56 MB, where release 0.3.4 took 1.8, 4.5 and 7.8: the middle of three runs
-each on 10 and 30 MB, and of five on 56 MB.
+each on 10 and 30 MB and of five on 56 MB, and of twice as many for release
+0.3.4.
 
 The kept index saves time only while your private files stay as they are. A
 privacy root that holds a file changing with every call gets nothing from it:
@@ -143,21 +146,25 @@ MB it took 10.6 where release 0.3.4 took 9.0. That is past the 10 seconds
 after which Claude Code cuts a hook off and runs the call unchecked. The
 second reading costs most where the files are many and small: on 50,000 files
 of about a hundred bytes that call took 6.7 seconds where release 0.3.4 took
-4.3, the middle of seven runs. The kept index saves no time on such files:
-with it a call took 4.4 seconds. The call after a second reading reads the
-files once.
+4.3, the middle of seven runs and of fourteen for release 0.3.4. The kept
+index saves no time on such files: with it a call took 4.4 seconds. The call
+after a second reading reads the files once.
 
 A call is refused when a private file is removed while the guard checks it, as
 a rule with `unreadable-file`. Run the call again.
 
-That refusal goes by the folder's path, and the guard sees only the calls a
-client shows it. A program an agent runs, or anything else that can write to
-the settings folder, can put another index in the kept one's place, as it can
-change the settings file that says what the guard checks. A copy made to match
-your current files is used as it is, so private words it leaves out pass the
-guard until a private file or a saved entry next changes. Delete the folder
-yourself to have the index built again. The index holds none of your words, so
-the guard knows it by its folder alone: a copy made elsewhere, or the folder
+The refusal of a path in the index's folder goes by the paths a call spells
+out, and the guard sees only the calls a client shows it. A call that reaches
+the folder another way is not refused by it: after a `cd`, through a shell
+pattern or a variable, by a command that walks the settings folder as `tar` or
+`grep -r` does, by a `file://` address, or by another name of the same volume.
+A program an agent runs, or anything else that can write to the settings
+folder, can put another index in the kept one's place, as it can change the
+settings file that says what the guard checks. A copy made to match your
+current files is used as it is, so private words it leaves out pass the guard
+until a private file or a saved entry next changes. Delete the folder yourself
+to have the index built again. The index holds none of your words, so the
+guard knows it by its folder alone: a copy made elsewhere, or the folder
 spelled in another letter case on a volume that ignores case, is a file like
 any other to the guard.
 
@@ -174,12 +181,18 @@ The kept index holds no letter and no digit: each one is written as a mark. So
 a guard of any release that reads a kept index as a private file finds no
 words in it, whatever the file is named: a backup of yours, or the index of
 another installation whose settings folder lies under your privacy root. It
-still counts as one private file, and reading it takes time. With 10 MB of
-made-up prose and such an index under the privacy root, a call that built the
-index took 2.3 seconds and the calls after it 0.8, and a guard still on
-release 0.3.4 took 2.1 on every call, where release 0.3.4 took 1.5 with no
-index there: the middle of seven runs each. Leave settings folders out of
-`privacy_roots`.
+still counts as one private file, which every call reads, and a change to it
+has the guard find the words again. This release reads a file of marks without
+searching it for words. Release 0.3.4 searches it. With such an index under
+the privacy root, a call that found the words again took 1.7 seconds on 10 MB
+of made-up prose, 7.1 on 46 MB and 8.5 on 56 MB, where release 0.3.4 took 1.5,
+6.6 and 7.8 with no index there. On 10 MB the calls after it took 0.8. A guard
+still on release 0.3.4 took 2.1, 9.1 and over 11 seconds on every call, the
+last of them past the 10 seconds a client waits: the middle of seven runs each
+on 10 MB and of three on 46 and 56 MB. Two installations whose privacy roots
+each hold the other's settings folder never settle: the index one keeps is a
+changed file to the other, whose next call finds the words again and keeps its
+own. Leave settings folders out of `privacy_roots`.
 
 A copy rewritten in letters and digits, as base64 or a hex dump, is a file of
 words to the guard. Made again each time the index changes, such a copy grows
