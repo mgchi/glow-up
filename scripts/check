@@ -19,8 +19,18 @@ if ! ./install --home "$check_home" --no-activate > "$check_directory/first-inst
 fi
 
 echo 'Running unit tests...'
-"$check_python" -m unittest discover -s runtime -q
-"$check_python" -m unittest discover -s evals -q
+for check_tests in runtime evals; do
+    if ! "$check_python" -m unittest discover -s "$check_tests" -q 2> "$check_directory/tests.log"; then
+        cat "$check_directory/tests.log" >&2
+        exit 1
+    fi
+    cat "$check_directory/tests.log" >&2
+    # A run that something ends early can leave with 0, so its closing line is looked for too.
+    if ! grep -q '^OK' "$check_directory/tests.log"; then
+        echo "The tests in $check_tests ended without their closing line."
+        exit 1
+    fi
+done
 
 echo 'Checking repeat installation...'
 if ! ./install --home "$check_home" --no-activate > "$check_directory/second-install.log"; then
