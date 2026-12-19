@@ -389,7 +389,7 @@ class WorkflowTests(unittest.TestCase):
             upload = self.event("PreToolUse", tool_name="upload", tool_input={"path": str(sent)})
             self.assertIn("private-path-egress", hook(self.store, self.settings_path, upload, "codex"))
 
-    def test_no_call_may_name_the_folder_of_the_kept_index(self) -> None:
+    def test_a_call_that_gives_a_path_in_the_folder_of_the_kept_index_is_refused(self) -> None:
         words = " ".join(f"indexfolder{number:03d}" for number in range(26))
         note = self.store.root / "note.md"
         note.write_text(words)
@@ -413,7 +413,11 @@ class WorkflowTests(unittest.TestCase):
                  "a read": ("Read", {"file_path": str(kept)}),
                  "a lone cat": ("Bash", {"command": f"cat {kept}"}),
                  "a list of the folder": ("Bash", {"command": f"ls {kept.parent}"}),
-                 "a copy out of it": ("Bash", {"command": f"cp {kept} {self.cwd}"})}
+                 "a copy out of it": ("Bash", {"command": f"cp {kept} {self.cwd}"}),
+                 "a file deeper in it": ("Bash", {"command": f"cat {kept.parent}/deeper/made-up.md"}),
+                 "a path that leaves its folder and comes back": ("Bash", {"command": f"cat {self.cwd}/../{kept.parent.name}/{kept.name}"}),
+                 "a write elsewhere whose text gives the folder": ("Write", {"file_path": str(self.cwd / "made-up.md"),
+                                                                            "content": f"The index is kept in {kept.parent} now"})}
         for label, (tool, tool_input) in calls.items():
             with self.subTest(label):
                 self.assertIn("private-path-egress", answer(tool, **tool_input))
@@ -489,6 +493,26 @@ class WorkflowTests(unittest.TestCase):
             reviewed_with(f"{store.kept_index.parent.name}/made-up.txt")
         self.assertTrue(reviewed_with("public.txt"))
 
+    def test_each_settings_file_keeps_an_index_in_a_folder_named_for_it(self) -> None:
+        other = self.settings_path.with_name("other.json")
+        for settings_path in (self.settings_path, other):
+            save_model(settings_path, self.store.settings)
+            agent_context.disclosure_index(Store(load_settings(settings_path), settings_path))
+        # Two installations with their settings in one folder would else write over each other's index on every call.
+        self.assertEqual(sorted(str(kept.relative_to(self.root)) for kept in self.root.rglob("disclosure-index.json")),
+                         ["other.json.index/disclosure-index.json", "settings.json.index/disclosure-index.json"])
+
+    def test_the_index_folder_is_withheld_when_the_settings_file_goes_by_another_name_of_its_folder(self) -> None:
+        # A Mac gives its temporary folder as /var or /tmp, which are other names for folders under /private.
+        given = Path(self.temporary.name) / "settings.json"
+        if given == self.settings_path or agent_context.linked_path(given):
+            self.skipTest("The temporary folder goes by one name here.")
+        store = Store(self.store.settings, given)
+        index = agent_context.disclosure_index(store)
+        self.assertEqual(index.kept, store.kept_index)
+        for spelled in (store.kept_index, self.store.kept_index):
+            self.assertIn("private-path-egress", guard(index, self.cwd, "Bash", {"command": f"cp {spelled} {self.cwd}"}))
+
     def test_a_store_opened_without_its_settings_file_keeps_no_index(self) -> None:
         words = " ".join(f"nowhere{number:03d}" for number in range(26))
         (self.store.root / "note.md").write_text(words)
@@ -501,7 +525,8 @@ class WorkflowTests(unittest.TestCase):
         words = " ".join(f"linkedfolder{number:03d}" for number in range(26))
         (self.store.root / "note.md").write_text(words)
         send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
-        folder, elsewhere = self.store.kept_index.parent, self.root / "elsewhere"
+        kept, elsewhere = self.store.kept_index, self.root / "elsewhere"
+        folder = kept.parent
         elsewhere.mkdir()
         in_its_place = {"a link to another folder": lambda: folder.symlink_to(elsewhere, target_is_directory=True),
                         "a file": lambda: folder.write_text("made-up")}
@@ -514,6 +539,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(list(elsewhere.iterdir()), [])
                 self.assertTrue(folder.is_symlink() or folder.read_text() == "made-up")
                 folder.unlink()
+        # A link where the index itself goes is left as it is, and nothing is written where it leads.
+        folder.mkdir()
+        kept.symlink_to(elsewhere / "made-up.json")
+        for _ in range(2):
+            self.assertIn("private-context", hook(self.store, self.settings_path, send, "codex"))
+        self.assertEqual((list(elsewhere.iterdir()), list(folder.iterdir()), kept.is_symlink()), ([], [kept], True))
 
     def test_a_hook_gives_its_answer_before_it_keeps_the_index_it_built(self) -> None:
         words = " ".join(f"answerfirst{number:03d}" for number in range(26))
@@ -611,12 +642,35 @@ class WorkflowTests(unittest.TestCase):
         # The copy stands in for one a disk holds up: it goes on until the process would have ended. Left alone it
         # gives up after 3.5 seconds, so an end set for much later than the guard's 2 is never seen.
         stalled, end, ended = self.stall(longest=3.5)
+        ended_at: list[float] = []
+
+        def end_now(code: int) -> None:
+            ended_at.append(time.monotonic())
+            end(code)
+
+        began = time.monotonic()
         with patch("agent_context.GUARD_SECONDS", 2.0), patch("disclosure.KEEP_LEAST", 0.01), \
-                patch("disclosure.keep", side_effect=stalled), patch("agent_context.os._exit", side_effect=end):
+                patch("disclosure.keep", side_effect=stalled), patch("agent_context.os._exit", side_effect=end_now):
             answer = self.hook_command(send)
         # A client that waits ten seconds for the hook would drop this answer with a copy still being written.
         self.assertIn("private-context", answer)
         self.assertEqual(ended, [0])
+        # The end comes with the guard's 2 seconds: set a second later, it would come after a client's own limit.
+        self.assertTrue(1.9 <= ended_at[0] - began <= 2.75, ended_at[0] - began)
+
+    def test_a_copy_that_fails_leaves_the_answer_and_no_timer(self) -> None:
+        words = " ".join(f"copyfails{number:03d}" for number in range(26))
+        (self.store.root / "note.md").write_text(words)
+        send = self.event("PreToolUse", tool_name="upload", tool_input={"text": words})
+        with patch("agent_context.keep_built", side_effect=RuntimeError("The copy failed.")) as keeping, patch("agent_context.os._exit"):
+            self.assertIn("private-context", self.hook_command(send))
+        keeping.assert_called_once()
+        # A timer left running would end the process with its own code when the guard's time is up, whatever ran by then.
+        for thread in threading.enumerate():
+            if isinstance(thread, threading.Timer):
+                self.addCleanup(thread.cancel)
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
 
     def test_a_guard_that_runs_out_of_time_refuses_the_call(self) -> None:
         commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})

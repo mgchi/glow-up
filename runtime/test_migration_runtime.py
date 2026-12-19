@@ -428,6 +428,8 @@ class MigrationRuntimeTests(unittest.TestCase):
         code, output, errors = self.cli("privacy", "--cwd", str(self.repo))
         self.assertEqual((code, errors), (0, ""))
         self.assertIn("passed", output)
+        # A command that is no hook keeps the guard's index, however long that takes: a hook has limits on it.
+        self.assertTrue((self.root / "settings.json.index" / "disclosure-index.json").is_file())
         for name, text in (("selected source", self.selected_text), ("scanner-only source", self.private_text)):
             with self.subTest(source=name):
                 outgoing.write_text("Public heading.\n" + text)
