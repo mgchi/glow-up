@@ -1261,8 +1261,11 @@ def brief_status(store: Store, settings_path: Path, cwd: Path, client: str | Non
 
 def refuse_late(answered: threading.Lock) -> None:
     if answered.acquire(blocking=False):
-        print(denial("guard-time-limit"), flush=True)
-        os._exit(0)
+        try:
+            print(denial("guard-time-limit"), flush=True)
+        finally:
+            # The write can fail, and under one long pattern match nothing else would end the process.
+            os._exit(0)
 
 
 def limit_hook(answered: threading.Lock) -> Callable[[], None]:

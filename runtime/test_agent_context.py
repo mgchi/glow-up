@@ -33,6 +33,9 @@ from disclosure import DisclosureError
 from team_runtime import ADVISER_DEFAULTS, Outcome, Provider
 from tool_privacy import denial, guard
 
+# Setup for a hook process: a match that would run for years, and while it runs no other thread of the process does.
+LONG_MATCH = "import re\nagent_context.guard = lambda *given: re.search('(a+)+$', 'a' * 64 + '!') or ''"
+
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -749,34 +752,32 @@ class WorkflowTests(unittest.TestCase):
 
     def test_one_long_pattern_match_does_not_hold_up_the_refusal(self) -> None:
         commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})
-        # A match that would run for years, and while it runs no other thread of the process does.
-        busy = "import re\nagent_context.guard = lambda *given: re.search('(a+)+$', 'a' * 64 + '!') or ''"
         # A client can start the hook with the alarm signal blocked or ignored.
         for handed_down in ("", "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})",
                             "signal.signal(signal.SIGALRM, signal.SIG_IGN)"):
             with self.subTest(handed_down=handed_down):
-                printed = self.hook_process(1.0, commit.model_dump_json(), f"{busy}\n{handed_down}")
+                printed = self.hook_process(1.0, commit.model_dump_json(), f"{LONG_MATCH}\n{handed_down}")
                 self.assertIn("guard-time-limit", json.loads(printed)["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def alarm_behind_the_timer(self, written: str) -> str:
+        """Setup for a hook process that one long match holds, the alarm late, and the timer's thread writing as given."""
+        return "\n".join((
+            LONG_MATCH, "import builtins, threading", "lead, arm = threading.current_thread(), signal.setitimer",
+            # The alarm goes off inside the match, and its handler first lets the thread run, which has waited since the limit.
+            "signal.setitimer = lambda which, seconds, *more: arm(which, seconds and seconds + 0.3, *more)",
+            "def write(*values, **options):", "    if threading.current_thread() is not lead:", f"        {written}",
+            "    builtins.print(*values, **options)", "agent_context.print = write"))
 
     def test_a_refusal_the_timer_is_writing_ends_the_hook_under_one_long_pattern_match(self) -> None:
         commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})
-        # The timer's thread has the refusal half written when the alarm goes off, and the long match starts after that.
-        staged = "\n".join((
-            "import builtins, re, threading",
-            "lead, writing = threading.current_thread(), threading.Event()",
-            "def write_slowly(*values, **options):",
-            "    if threading.current_thread() is not lead:",
-            "        writing.set()",
-            "        time.sleep(0.3)",
-            "    builtins.print(*values, **options)",
-            "def match_late(*given):",
-            "    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})",
-            "    writing.wait(5)",
-            "    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})",
-            "    return re.search('(a+)+$', 'a' * 64 + '!') or ''",
-            "agent_context.print, agent_context.guard = write_slowly, match_late"))
-        printed = self.hook_process(1.0, commit.model_dump_json(), staged)
+        # The thread has the refusal half written when the alarm's handler runs on, and the match is what it runs on into.
+        printed = self.hook_process(1.0, commit.model_dump_json(), self.alarm_behind_the_timer("time.sleep(0.6)"))
         self.assertIn("guard-time-limit", json.loads(printed)["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_a_refusal_that_cannot_be_written_still_ends_the_hook(self) -> None:
+        commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})
+        # A client that has closed the hook's output gets no answer, and the hook must not stay in the match for it.
+        self.assertEqual(self.hook_process(1.0, commit.model_dump_json(), self.alarm_behind_the_timer("raise BrokenPipeError")), "")
 
     def test_input_that_never_ends_is_refused(self) -> None:
         printed = self.hook_process(1.0, None)
