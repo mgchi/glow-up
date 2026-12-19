@@ -20,6 +20,8 @@ CHUNK = 65536
 MAX_TOKEN = 1024 * 1024
 WORDS = re.compile(r"[^\W_]+", re.UNICODE)
 WORD_LETTERS = re.compile(r"[^\W_]*", re.UNICODE)
+# The bytes that are no part of a word wherever they stand: all of ASCII but its letters and digits.
+WORDLESS = bytes(byte for byte in range(128) if not chr(byte).isalnum())
 PATTERNS = {
     "provider-token": re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|xox[baprs]-[A-Za-z0-9-]{20,})\b"),
     "cloud-key": re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
@@ -159,7 +161,9 @@ class RawScanner:
                 if pattern.search(secret_text):
                     raise DisclosureError(category)
         self.secret_tail = secret_text[-4096:]
-        text = self.carry + decoded
+        # A chunk of marks alone holds no word and ends the one before it, as its first character does. Another
+        # guard's kept index is such a file, many times the size of the notes, and the search for words is most of reading it.
+        text = self.carry + (decoded if data.translate(None, WORDLESS) else decoded[:1])
         # The word the text ends in may go on in the next chunk. It is read from the end backwards:
         # a search for it from the front starts over at every letter of a long run.
         unfinished = 0 if final else WORD_LETTERS.match(text[::-1]).end()

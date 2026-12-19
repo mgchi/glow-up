@@ -146,6 +146,30 @@ class DisclosureTests(unittest.TestCase):
                 # Fed in one piece, the scanner cuts it itself: inside a word and inside a letter's bytes.
                 self.assertEqual(self.collected(data, []).words, word_runs(data))
 
+    def test_a_run_of_marks_longer_than_a_chunk_parts_words_as_one_blank_does(self) -> None:
+        marks = b"!#$%&'()*+-./;<>?@^`|~\"_,:[]{} \n"
+        words = [f"marked{number:04d}".encode() for number in range(60)]
+        first, rest = b" ".join(words[:30]), b" ".join(words[30:])
+        # What stands before the marks ends at a chunk's end, one byte before it or one byte after: the words, or
+        # with `torn` the first bytes of a letter the marks leave unfinished.
+        for torn, head, run in itertools.product((b"", b"\xce", b"\xe7\xa7"), (CHUNK - 1, CHUNK, CHUNK + 1),
+                                                 (CHUNK - 1, CHUNK, 2 * CHUNK, 2 * CHUNK + 5)):
+            data = b"-" * (head - len(first + torn)) + first + torn + (marks * run)[:run] + rest
+            with self.subTest(torn=torn, head=head, run=run):
+                self.assertEqual(self.collected(data, []).words, word_runs(data))
+        self.assertTrue(word_runs(data))
+
+    def test_a_chunk_with_no_ascii_letter_gives_its_words(self) -> None:
+        # Whole chunks of digits, and of letters past ASCII, with blanks between: a chunk of marks alone holds no word.
+        for name, letters in (("digits", "0123456789"), ("Greek", "αβγδεζηθικ"), ("Hebrew", "אבגדהוזחטי"), ("Han", "一二三四五六七八九十")):
+            table = str.maketrans("0123456789", letters)
+            data = " ".join(f"{number:06d}".translate(table) for number in range(30000)).encode()
+            self.assertGreater(len(data), 3 * CHUNK)
+            with self.subTest(letters=name):
+                found = word_runs(data)
+                self.assertEqual(len(found), 30000 - 23)
+                self.assertEqual(self.collected(data, []).words, found)
+
     def test_a_key_word_before_a_long_blank_run_is_read_in_step_with_its_length(self) -> None:
         started = time.monotonic()
         self.index.scan("pass" + "word" + " " * 48000 + "x")
@@ -723,6 +747,22 @@ class KeptIndexTests(unittest.TestCase):
             with self.subTest(copy=label):
                 copy.write_bytes(data)
                 self.assertEqual(build_index(self.root, self.entries).words, without.words)
+
+    def test_a_kept_index_read_as_a_private_file_is_not_searched_for_words(self) -> None:
+        self.through_the_copy()
+        whole = self.kept.read_bytes()
+
+        def searched(data: bytes) -> int:
+            index, counted = DisclosureIndex(root=self.root), mock.Mock(wraps=disclosure.WORDS)
+            with mock.patch("disclosure.WORDS", counted):
+                RawScanner(index, collecting=True).feed(data, final=True)
+            self.assertEqual((index.words, len(index.files)), (set(), 1))
+            return sum(len(call.args[0]) for call in counted.findall.call_args_list)
+
+        # Another installation's kept index can be hundreds of megabytes, and the search for words is most of reading one.
+        self.assertLess(searched(whole * (8 * CHUNK // len(whole) + 1)), CHUNK)
+        # The count is of the search every other chunk goes through. Words this short make no run that counts.
+        self.assertGreater(searched(b"ab " * 4 * CHUNK), 8 * CHUNK)
 
     def test_two_guards_that_read_each_others_kept_index_keep_theirs_at_one_size(self) -> None:
         # Two installations with both contexts under one privacy root: to each guard the other's kept index is a private file.
