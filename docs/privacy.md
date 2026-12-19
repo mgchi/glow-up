@@ -103,9 +103,12 @@ settings folder is reached through a link.
 
 The index lies outside your context root, so a backup or a sync of your notes
 leaves it behind, and another installation whose privacy root holds your
-context root reads no index there. The guard treats the index's folder as
-private: a call that sends or copies a file out of it is refused with
-`private-path-egress`, as one that sends a note is.
+context root reads no index there. No call the guard checks may name the
+index's folder: a call that reads, writes, lists, sends or copies a file there
+is refused, as a rule with `private-path-egress`. A settings folder inside
+your context root or a privacy root is the exception: there a call may open,
+list or write a file of the index's folder as it may any private file, and
+still may not send or copy one.
 
 A hook gives its answer before it keeps the index. The client waits for a hook
 to end and drops the answer of one it cuts off, so keeping the index has
@@ -145,15 +148,16 @@ of about a hundred bytes that call took 7.6 seconds where release 0.3.4 took
 A call is refused when a private file is removed while the guard checks it, as
 a rule with `unreadable-file`. Run the call again.
 
-The guard does not stop a call that writes to the kept index. An agent, or
-anything else that can write to the settings folder, can put another index in
-its place, as it can change the settings file that says what the guard checks.
-A copy made to match your current files is used as it is, so private words it
-leaves out pass the guard until a private file or a saved entry next changes.
-Delete the folder to have the index built again. The index holds none of your
-words, so the guard knows it by its folder alone: a copy made elsewhere, or
-the folder spelled in another letter case on a volume that ignores case, is a
-file like any other to the guard.
+That refusal goes by the folder's path, and the guard sees only the calls a
+client shows it. A program an agent runs, or anything else that can write to
+the settings folder, can put another index in the kept one's place, as it can
+change the settings file that says what the guard checks. A copy made to match
+your current files is used as it is, so private words it leaves out pass the
+guard until a private file or a saved entry next changes. Delete the folder
+yourself to have the index built again. The index holds none of your words, so
+the guard knows it by its folder alone: a copy made elsewhere, or the folder
+spelled in another letter case on a volume that ignores case, is a file like
+any other to the guard.
 
 The folder is the guard's own. It writes over a file named
 `disclosure-index.json` there. On a volume that ignores letter case it writes

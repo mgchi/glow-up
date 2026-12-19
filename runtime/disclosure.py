@@ -101,7 +101,7 @@ class DisclosureIndex(BaseModel):
     words: set[str] = Field(default_factory=set)
     files: set[str] = Field(default_factory=set)
     private_github_repositories: dict[str, str] = Field(default_factory=dict)
-    # Where this index is kept between calls. Its folder is private, as the sources are.
+    # Where this index is kept between calls. No call may name a path in its folder.
     kept: Path | None = None
     _unkept: Unkept | None = PrivateAttr(default=None)
 

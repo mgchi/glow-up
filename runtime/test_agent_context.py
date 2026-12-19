@@ -31,7 +31,7 @@ from agent_context import (
 )
 from disclosure import DisclosureError
 from team_runtime import ADVISER_DEFAULTS, Outcome, Provider
-from tool_privacy import denial
+from tool_privacy import denial, guard
 
 
 class WorkflowTests(unittest.TestCase):
@@ -388,6 +388,106 @@ class WorkflowTests(unittest.TestCase):
         for sent in (kept, kept.with_name(f".{kept.name}.abcd1234")):
             upload = self.event("PreToolUse", tool_name="upload", tool_input={"path": str(sent)})
             self.assertIn("private-path-egress", hook(self.store, self.settings_path, upload, "codex"))
+
+    def test_no_call_may_name_the_folder_of_the_kept_index(self) -> None:
+        words = " ".join(f"indexfolder{number:03d}" for number in range(26))
+        note = self.store.root / "note.md"
+        note.write_text(words)
+
+        def answer(tool: str, **tool_input: object) -> str:
+            return hook(self.store, self.settings_path, self.event("PreToolUse", tool_name=tool, tool_input=tool_input), "codex")
+
+        self.assertIn("private-context", answer("upload", text=words))
+        kept = self.store.kept_index
+        new = kept.with_name("made-up.md")
+        self.assertTrue(kept.exists())
+        # A note is opened and written where it lies. The index's folder is no such place: private words stay out of it.
+        self.assertEqual([answer("Read", file_path=str(note)), answer("Write", file_path=str(note), content=words)], ["", ""])
+        self.assertIn("private-context", answer("Write", file_path=str(new), content=words))
+        # The index holds a value for each run of private words and no call has a use for it, so none may name its folder.
+        patch_there = f"*** Begin Patch\n*** Add File: {new}\n+made-up\n*** End Patch\n"
+        calls = {"a write over it": ("Write", {"file_path": str(kept), "content": "made-up"}),
+                 "a write beside it": ("Write", {"file_path": str(new), "content": "made-up"}),
+                 "an edit": ("Edit", {"file_path": str(kept), "old_string": "!", "new_string": "#"}),
+                 "a patch": ("apply_patch", {"patch": patch_there}),
+                 "a read": ("Read", {"file_path": str(kept)}),
+                 "a lone cat": ("Bash", {"command": f"cat {kept}"}),
+                 "a list of the folder": ("Bash", {"command": f"ls {kept.parent}"}),
+                 "a copy out of it": ("Bash", {"command": f"cp {kept} {self.cwd}"})}
+        for label, (tool, tool_input) in calls.items():
+            with self.subTest(label):
+                self.assertIn("private-path-egress", answer(tool, **tool_input))
+        # A folder of the same name elsewhere is a folder like any other.
+        self.assertEqual(answer("Write", file_path=str(self.cwd / kept.parent.name / "made-up.md"), content="made-up"), "")
+        # A link to it is refused as any link is, and the guard follows none to learn where it leads.
+        (self.cwd / "link").symlink_to(kept)
+        (self.cwd / kept.parent.name).symlink_to(kept.parent)
+        for route in (self.cwd / "link", self.cwd / kept.parent.name / kept.name):
+            self.assertIn("linked-file", answer("upload", path=str(route)))
+        # A client may give the folder it works in by a relative name, and inside the folder a file's name alone reaches it.
+        with contextlib.chdir(kept.parent):
+            sent = guard(agent_context.disclosure_index(self.store), Path("."), "Bash", {"command": f"cp {kept.name} {self.cwd}"})
+        self.assertIn("private-path-egress", sent)
+
+    def test_a_word_that_does_not_name_the_index_folder_costs_no_look_at_the_disk(self) -> None:
+        # A call can hold thousands of words, and each one is a path it might name.
+        written = {"file_path": str(self.cwd / "made-up.md"), "content": " ".join(f"word{number}" for number in range(200))}
+        index = agent_context.disclosure_index(self.store)
+        self.assertEqual(index.kept, self.store.kept_index)
+        resolving = Path.resolve
+
+        def resolved() -> int:
+            with patch.object(Path, "resolve", autospec=True, side_effect=resolving) as resolve:
+                self.assertEqual(guard(index, self.cwd, "Write", written), "")
+            return resolve.call_count
+
+        with_the_folder = resolved()
+        index.kept = None
+        self.assertEqual(with_the_folder, resolved())
+
+    def test_the_index_folder_under_a_privacy_root_is_opened_and_written_as_any_private_file(self) -> None:
+        held = self.cwd / "held"
+        held.mkdir()
+        settings_path = held / "settings.json"
+        self.store.settings.projects[0].privacy_roots = [held]
+        save_model(settings_path, self.store.settings)
+        store = Store(load_settings(settings_path), settings_path)
+
+        def answer(tool: str, **tool_input: object) -> str:
+            return hook(store, settings_path, self.event("PreToolUse", tool_name=tool, tool_input=tool_input), "codex")
+
+        self.assertEqual(answer("upload", text="made-up"), "")
+        kept = store.kept_index
+        self.assertTrue(kept.exists())
+        # The privacy root makes every file under it private, so a call opens and writes there as in a note.
+        local = [("Read", {"file_path": str(kept)}), ("Write", {"file_path": str(kept.with_name("made-up.md")), "content": "made-up"}),
+                 ("Bash", {"command": f"ls {kept.parent}"})]
+        self.assertEqual([answer(tool, **tool_input) for tool, tool_input in local], ["", "", ""])
+        for tool, tool_input in (("upload", {"path": str(kept)}), ("Bash", {"command": f"cp {kept} {self.cwd}"})):
+            self.assertIn("private-path-egress", answer(tool, **tool_input))
+
+    def test_a_file_in_the_folder_of_the_kept_index_is_no_evidence_for_an_adviser(self) -> None:
+        def git_command(*args: str) -> None:
+            subprocess.run(["git", "-C", str(self.cwd), *args], check=True, capture_output=True)
+
+        # A settings file kept in a repository puts the index's folder there too.
+        settings_path = self.cwd / "settings.json"
+        save_model(settings_path, self.store.settings)
+        git_command("init", "-q")
+        add_project(settings_path, "example", self.cwd, adviser_access="selected-files")
+        store = Store(load_settings(settings_path), settings_path)
+        atomic_text(self.cwd / "public.txt", "made-up")
+        atomic_text(store.kept_index.with_name("made-up.txt"), "made-up")
+        git_command("add", "--force", ".")
+        git_command("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture files")
+        run_id = begin(store, settings_path, self.cwd, "Plan the database migration.", client="codex", session="session").run_id
+
+        def reviewed_with(name: str) -> bool:
+            return review(store, settings_path, run_id, "Review the change.", repo_files=[Path(name)]).review is not None
+
+        with self.assertRaisesRegex(DisclosureError, "repository-evidence-path"):
+            reviewed_with(f"{store.kept_index.parent.name}/made-up.txt")
+        self.assertTrue(reviewed_with("public.txt"))
 
     def test_a_store_opened_without_its_settings_file_keeps_no_index(self) -> None:
         words = " ".join(f"nowhere{number:03d}" for number in range(26))

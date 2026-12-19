@@ -6,7 +6,7 @@ from pathlib import Path
 
 from context_store import Project, git, linked_path, sensitive_path
 from disclosure import DisclosureError, DisclosureIndex
-from tool_privacy import git_bytes, private
+from tool_privacy import git_bytes, withheld
 
 
 def selected_files(root: Path, project: Project, paths: list[Path], index: DisclosureIndex) -> str:
@@ -23,7 +23,7 @@ def selected_files(root: Path, project: Project, paths: list[Path], index: Discl
         name = path.as_posix()
         if (not path.parts or path.is_absolute() or any(part.startswith(".") for part in path.parts)
                 or any(ord(char) < 32 for char in name) or sensitive_path(name)
-                or any(linked_path(base / path) or private(base / path, index) for base in {root, *project.roots})):
+                or any(linked_path(base / path) or withheld(base / path, index) for base in {root, *project.roots})):
             raise DisclosureError("repository-evidence-path")
         entry = git_bytes(root, ["--literal-pathspecs", "ls-tree", "-l", "-z", commit, "--", name])
         if entry.count(b"\0") != 1:

@@ -125,9 +125,19 @@ def private(path: Path, index: DisclosureIndex) -> bool:
     resolved = path.resolve()
     return (resolved.is_relative_to(index.root.resolve())
             or resolved in {source.resolve() for source in index.source_files}
-            or any(resolved.is_relative_to(root.resolve()) for root in index.private_roots)
-            # The kept index holds a value for each run of private words, so its folder is private wherever it lies.
-            or (index.kept is not None and resolved.is_relative_to(index.kept.parent.resolve())))
+            or any(resolved.is_relative_to(root.resolve()) for root in index.private_roots))
+
+
+def withheld(path: Path, index: DisclosureIndex) -> bool:
+    """What only a private operation may name. No operation on the kept index's folder is private: the index
+    holds a value for each run of private words, and no call has a use for it."""
+    if private(path, index):
+        return True
+    folder = index.kept.parent if index.kept is not None else None
+    # A call can hold thousands of words, each a path it might name. Short of a link a path reaches the folder
+    # only by naming it, so the name is looked for before the disk is asked anything.
+    return (folder is not None and folder.name in path.absolute().parts and not linked(path)
+            and path.resolve().is_relative_to(folder.resolve()))
 
 
 def shell_words(command: str) -> list[str]:
@@ -400,7 +410,7 @@ def references(texts: list[str], cwd: Path, index: DisclosureIndex | None = None
                 path = path_at(candidate, cwd)
                 # A private glob or not-yet-created file is still a private
                 # reference; existence must not turn a denied command public.
-                if path.exists() or path.is_symlink() or (index is not None and private(path, index)):
+                if path.exists() or path.is_symlink() or (index is not None and withheld(path, index)):
                     paths.add(path)
             except (OSError, RuntimeError, ValueError):
                 continue
@@ -899,7 +909,7 @@ def guard(index: DisclosureIndex, cwd: Path, tool_name: str, tool_input: JsonVal
             # Resolve and scan this one executable; attachment arguments stay as written.
             if path == executable and linked(path):
                 path = path.resolve(strict=True)
-            if private(path, index):
+            if withheld(path, index):
                 raise DisclosureError('private-path-egress')
             # A write or edit sends only its own text, so a file that text names is not attached.
             if edited is not None and path != edited:
