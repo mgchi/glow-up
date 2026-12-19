@@ -22,7 +22,7 @@ from types import CodeType, ModuleType
 from unittest import mock
 
 import disclosure
-from disclosure import CHUNK, MAX_TOKEN, DisclosureError, DisclosureIndex, RawScanner, build_index
+from disclosure import CHUNK, FIRST_LOOK, MAX_TOKEN, SECOND_LOOK, DisclosureError, DisclosureIndex, RawScanner, build_index
 
 # Words whose lowered form is longer than the word, or holds a mark that is no letter.
 FOLDED_LONGER = ["Straße", "ﬁn", "İl", "ŉa", "ǰo", "ΐ", "ﬃ", "ẞ"]
@@ -83,6 +83,17 @@ class DisclosureTests(unittest.TestCase):
         scanner.feed(data[:split])
         with self.assertRaisesRegex(DisclosureError, "provider-token"):
             scanner.feed(data[split:], final=True)
+
+    def test_credentials_are_found_through_feeds_of_marks_alone(self) -> None:
+        dashes, name = "-" * 5, "pass" + "word"
+        # No word is looked for in a chunk of marks alone. A credential is: its dashes and signs are such marks.
+        for category, feeds in (("private-key", (dashes, "BEGIN PRIVATE " + "KEY", dashes)),
+                                ("credential-assignment", (f"the {name}", "=" + "-" * 16 + "\n"))):
+            scanner = RawScanner(DisclosureIndex(root=self.root))
+            with self.subTest(category=category), self.assertRaisesRegex(DisclosureError, category):
+                for feed in feeds:
+                    scanner.feed(feed.encode())
+                scanner.feed(b"", final=True)
 
     def test_whole_file_scan_checks_beyond_an_excerpt(self) -> None:
         path = self.root / "outgoing.txt"
@@ -158,6 +169,19 @@ class DisclosureTests(unittest.TestCase):
             with self.subTest(torn=torn, head=head, run=run):
                 self.assertEqual(self.collected(data, []).words, word_runs(data))
         self.assertTrue(word_runs(data))
+
+    def test_words_after_a_feeds_first_bytes_of_marks_are_found(self) -> None:
+        words = " ".join(f"after{number:04d}" for number in range(30)).encode()
+        # A look at a feed's first bytes meets marks alone, so the rest of the feed decides: in a feed shorter than a
+        # chunk, in a whole chunk with marks at both ends, and where the one letter is the byte after the look's last.
+        for look in (FIRST_LOOK, SECOND_LOOK):
+            rule = b"-" * (look + 900)
+            for name, data, cuts in (("a short feed", rule + words, []),
+                                     ("a whole chunk", (rule + words + b"\n").ljust(CHUNK, b"-"), []),
+                                     ("one letter", words + b" " + b"-" * look + b"x" + b"-" * 10, [len(words) + 1])):
+                with self.subTest(name, look=look):
+                    self.assertTrue(word_runs(data))
+                    self.assertEqual(self.collected(data, cuts).words, word_runs(data))
 
     def test_a_chunk_with_no_ascii_letter_gives_its_words(self) -> None:
         # Whole chunks of digits, and of letters past ASCII, with blanks between: a chunk of marks alone holds no word.
