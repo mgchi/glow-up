@@ -1268,10 +1268,26 @@ def refuse_late(answered: threading.Lock) -> None:
 def limit_hook(answered: threading.Lock) -> Callable[[], None]:
     """Refuse once the guard's time is up, however the guard is busy. Returns the call that lifts the limit."""
     left = max(GUARD_SECONDS - (time.monotonic() - STARTED), 0.001)
+    timing = threading.Event()
+
+    def timed() -> None:
+        timing.set()
+        try:
+            refuse_late(answered)
+        finally:
+            timing.clear()
+
+    def alarmed(*_: object) -> None:
+        refuse_late(answered)
+        # The thread may have the refusal half written, and it ends the process only once this thread lets it
+        # run. A long pattern match that went on from here would keep it from running.
+        while timing.is_set():
+            time.sleep(0.001)
+
     # A thread refuses while the guard waits on the database or on git. An alarm refuses while one long
     # pattern match keeps every other thread from running.
-    late = threading.Timer(left, refuse_late, [answered])
-    before = signal.signal(signal.SIGALRM, lambda *_: refuse_late(answered))
+    late = threading.Timer(left, timed)
+    before = signal.signal(signal.SIGALRM, alarmed)
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     signal.setitimer(signal.ITIMER_REAL, left)
     late.start()

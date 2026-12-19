@@ -758,6 +758,26 @@ class WorkflowTests(unittest.TestCase):
                 printed = self.hook_process(1.0, commit.model_dump_json(), f"{busy}\n{handed_down}")
                 self.assertIn("guard-time-limit", json.loads(printed)["hookSpecificOutput"]["permissionDecisionReason"])
 
+    def test_a_refusal_the_timer_is_writing_ends_the_hook_under_one_long_pattern_match(self) -> None:
+        commit = self.event("PreToolUse", tool_name="Bash", tool_input={"command": "git commit -m Public"})
+        # The timer's thread has the refusal half written when the alarm goes off, and the long match starts after that.
+        staged = "\n".join((
+            "import builtins, re, threading",
+            "lead, writing = threading.current_thread(), threading.Event()",
+            "def write_slowly(*values, **options):",
+            "    if threading.current_thread() is not lead:",
+            "        writing.set()",
+            "        time.sleep(0.3)",
+            "    builtins.print(*values, **options)",
+            "def match_late(*given):",
+            "    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})",
+            "    writing.wait(5)",
+            "    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})",
+            "    return re.search('(a+)+$', 'a' * 64 + '!') or ''",
+            "agent_context.print, agent_context.guard = write_slowly, match_late"))
+        printed = self.hook_process(1.0, commit.model_dump_json(), staged)
+        self.assertIn("guard-time-limit", json.loads(printed)["hookSpecificOutput"]["permissionDecisionReason"])
+
     def test_input_that_never_ends_is_refused(self) -> None:
         printed = self.hook_process(1.0, None)
         self.assertIn("guard-time-limit", json.loads(printed)["hookSpecificOutput"]["permissionDecisionReason"])

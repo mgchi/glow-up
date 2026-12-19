@@ -19,6 +19,7 @@ Each release lists what changed for someone who uses Glow Up. `glow-up --version
 
 - Release 0.3.4 read a long run of blanks on the line of a commit or push slowly. A commit followed by 20,000 blanks took about 5 seconds, and one followed by 100,000 was refused with `guard-time-limit`. The guard now reads a run of blanks that follows a commit once, and 200,000 of them take under half a second.
 - `./scripts/check` fails when a run of the unit tests ends before the last test has run. A run that something ended early could leave with exit code 0 and pass.
+- A hook held up by one long pattern match could write its `guard-time-limit` refusal and then never end. A client cuts such a hook off at its own 10 seconds and drops its answer, so the commit or push ran unchecked. Two things send that refusal, an alarm and a timer's thread. When the thread had the refusal half written, the alarm's handler went back into the match, and the match let no other thread run, so the thread never ended the process. The handler now waits for the thread. Release 0.3.4 has the same fault: of 2,700 such hooks started 180 at a time, 3 never ended under release 0.3.4 and none with the fix, the two taking turns.
 
 ## 0.3.4 (2026-12-18)
 
