@@ -128,10 +128,10 @@ each on 10 and 30 MB, and of five on 56 MB.
 
 The kept index saves time only while your private files stay as they are. A
 privacy root that holds a file changing with every call gets nothing from it:
-each call finds the words again and then keeps the index, which made a call up
-to a tenth longer there. Glow Up's own database is such a file under a client
-whose calls it counts, so leave `<context-root>/local` out of `privacy_roots`,
-yours and any other installation's.
+each call finds the words again and then keeps the index, which made a call
+about a tenth longer there. Glow Up's own database is such a file under a
+client whose calls it counts, so leave `<context-root>/local` out of
+`privacy_roots`, yours and any other installation's.
 
 A file renamed or moved leaves the kept index good. A file saved again with
 the same words has a new time of last change, so the next call finds the words
@@ -142,8 +142,10 @@ words. On 56 MB that call took 9.0 seconds where release 0.3.4 took 7.8. On 66
 MB it took 10.6 where release 0.3.4 took 9.0. That is past the 10 seconds
 after which Claude Code cuts a hook off and runs the call unchecked. The
 second reading costs most where the files are many and small: on 50,000 files
-of about a hundred bytes that call took 7.6 seconds where release 0.3.4 took
-4.7. The call after it reads the files once.
+of about a hundred bytes that call took 6.7 seconds where release 0.3.4 took
+4.3, the middle of seven runs. The kept index saves no time on such files:
+with it a call took 4.4 seconds. The call after a second reading reads the
+files once.
 
 A call is refused when a private file is removed while the guard checks it, as
 a rule with `unreadable-file`. Run the call again.
@@ -174,9 +176,10 @@ words in it, whatever the file is named: a backup of yours, or the index of
 another installation whose settings folder lies under your privacy root. It
 still counts as one private file, and reading it takes time. With 10 MB of
 made-up prose and such an index under the privacy root, a call that built the
-index took 2.7 seconds and the calls after it 0.9, and a guard still on
-release 0.3.4 took 2.4 on every call, where release 0.3.4 took 1.7 with no
-index there. Leave settings folders out of `privacy_roots`.
+index took 2.3 seconds and the calls after it 0.8, and a guard still on
+release 0.3.4 took 2.1 on every call, where release 0.3.4 took 1.5 with no
+index there: the middle of seven runs each. Leave settings folders out of
+`privacy_roots`.
 
 A copy rewritten in letters and digits, as base64 or a hex dump, is a file of
 words to the guard. Made again each time the index changes, such a copy grows
