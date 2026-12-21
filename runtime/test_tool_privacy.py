@@ -1170,6 +1170,39 @@ class WhatACommitTakesTests(unittest.TestCase):
         with self.assertRaisesRegex(DisclosureError, "private-repository-destination"):
             staged(self.index, tree)
 
+    def test_a_hook_in_a_linked_working_tree_checks_the_repository_it_commits_to(self) -> None:
+        """Git hands a hook it runs in a linked working tree `GIT_DIR`, which names that repository in every folder."""
+        self.private_repository(self.repo)
+        other = self.root / "other"
+        tree = self.root / "tree"
+        own = self.root / "own"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        for arguments in (["remote", "add", "origin", "git@github.com:example/public-notes.git"],
+                          ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                           "-c", "core.hooksPath=/dev/null", "commit", "-q", "--allow-empty", "-m", "Fixture"],
+                          ["worktree", "add", "-q", "-b", "side", str(tree)]):
+            subprocess.run(["git", "-C", str(other), *arguments], check=True)
+        self.git("worktree", "add", "-q", "-b", "side", str(own))
+
+        def handed_to_a_hook(folder: Path) -> dict[str, str]:
+            found = subprocess.run(["git", "-C", str(folder), "rev-parse", "--absolute-git-dir"],
+                                   capture_output=True, text=True, check=True).stdout.rstrip("\n")
+            return {"GIT_DIR": found}
+
+        (tree / "fresh.md").write_text("My own notes.\n")
+        subprocess.run(["git", "-C", str(tree), "add", "fresh.md"], check=True)
+        with patch.dict(os.environ, handed_to_a_hook(tree)):
+            # Another repository's working tree is no way into the private one, and stays public output.
+            self.assertFalse(verified_private_repository(self.index, tree))
+            staged(self.index, tree)
+            (tree / "fresh.md").write_text(self.words)
+            subprocess.run(["git", "-C", str(tree), "add", "fresh.md"], check=True)
+            with self.assertRaisesRegex(DisclosureError, "private-context"):
+                staged(self.index, tree)
+        with patch.dict(os.environ, handed_to_a_hook(own)):
+            with self.assertRaisesRegex(DisclosureError, "private-repository-destination"):
+                staged(self.index, own)
+
     def test_more_ways_to_write_the_words_are_refused_with_the_form(self) -> None:
         (self.repo / "fresh.md").write_text(self.words)
         self.git("add", "fresh.md")
