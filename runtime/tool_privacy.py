@@ -420,12 +420,19 @@ def references(texts: list[str], cwd: Path, index: DisclosureIndex | None = None
 # `git replace` makes Git show one object in place of another. A commit and a push take the object itself,
 # so every read asks for it as it is stored.
 GIT_READ = ['git', '--no-replace-objects']
+# Each makes Git read the repository it names, in whatever folder a command runs. Git sets the first for a hook
+# it runs in a linked working tree.
+REPOSITORY_VARIABLES = ('GIT_DIR', 'GIT_COMMON_DIR')
 
 
-def git_bytes(cwd: Path, args: list[str], *, missing: bool = False, timeout: float = 5) -> bytes:
+def git_bytes(cwd: Path, args: list[str], *, missing: bool = False, timeout: float = 5, on_disk: bool = False) -> bytes:
+    """With `on_disk`, read the repository `cwd` is in, whichever one the environment names."""
+    environment = None
+    if on_disk:
+        environment = {name: value for name, value in os.environ.items() if name not in REPOSITORY_VARIABLES}
     with tempfile.TemporaryFile() as output:
         try:
-            result = subprocess.run([*GIT_READ, '-C', str(cwd), *args], stdout=output,
+            result = subprocess.run([*GIT_READ, '-C', str(cwd), *args], stdout=output, env=environment,
                                     stderr=subprocess.DEVNULL, timeout=timeout, check=False)
             if result.returncode:
                 if missing:
@@ -500,9 +507,9 @@ def head_matches(index: DisclosureIndex, cwd: Path) -> set[tuple[str, str]]:
     return matches
 
 
-def git_store(cwd: Path) -> Path | None:
+def git_store(cwd: Path, *, on_disk: bool = False) -> Path | None:
     """The folder that holds the repository `cwd` is in, which every working tree of that repository shares."""
-    found = git_bytes(cwd, ['rev-parse', '--git-common-dir'], missing=True).decode().rstrip('\n')
+    found = git_bytes(cwd, ['rev-parse', '--git-common-dir'], missing=True, on_disk=on_disk).decode().rstrip('\n')
     return cwd / found if found else None
 
 
@@ -510,9 +517,10 @@ def registered_private(index: DisclosureIndex, cwd: Path) -> tuple[str, str] | N
     """The registered private repository `cwd` is in, as its folder and its GitHub name."""
     if not index.private_github_repositories:
         return None
+    # A commit goes to the repository the environment names. A registered folder is in the one it lies in on disk.
     store = git_store(cwd)
     for folder, name in index.private_github_repositories.items():
-        registered = git_store(Path(folder))
+        registered = git_store(Path(folder), on_disk=True)
         try:
             # Compared as files on disk: another spelling of the path, the `.git` folder and a second working
             # tree all reach the same repository.
