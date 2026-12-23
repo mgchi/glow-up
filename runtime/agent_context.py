@@ -1126,11 +1126,16 @@ def refresh(store: Store, run_id: str, *, settings_path: Path = SETTINGS_PATH) -
     return receipt(store, run_id, packet=packet, settings_path=settings_path)
 
 
+def wrong_fields(error: ValidationError) -> list[str]:
+    """The fields of a file that are wrong and why, without their values."""
+    return [f"{'.'.join(map(str, item['loc'])) or 'file'}: {item['msg']}" for item in error.errors(include_input=False)[:6]]
+
+
 def checkpoint_guidance(error: Exception, local: bool) -> str:
     """What to fix in a checkpoint file of the wrong shape: field names, never the file's values."""
     if not isinstance(error, ValidationError):
         return ""
-    fields = [f"{'.'.join(map(str, item['loc'])) or 'file'}: {item['msg']}" for item in error.errors(include_input=False)[:6]]
+    fields = wrong_fields(error)
     shape = f'{{"answer": "...", "checkpoint": {MEMORY_SHAPE}}}' if local else MEMORY_SHAPE
     return "\n".join([*fields, f"Expected {shape}. kind is preference, decision or lesson; "
                                "scope is personal for every project, or left out for this session's project; "
@@ -1672,6 +1677,10 @@ def main() -> int:
             print(f"Operation failed ({error.category if isinstance(error, DisclosureError) else type(error).__name__}).", file=sys.stderr)
             if isinstance(error, FixableError):
                 print(error, file=sys.stderr)
+            elif isinstance(error, ValidationError) and error.title == Settings.__name__:
+                print(f"Fix this in {options.settings}:", *wrong_fields(error), sep="\n", file=sys.stderr)
+            elif isinstance(error, OSError) and error.filename:
+                print(f"{error.strerror}: {error.filename}", file=sys.stderr)
             elif options.command == "checkpoint":
                 print(checkpoint_guidance(error, bool(options.local_file)), file=sys.stderr, end="")
         return 1

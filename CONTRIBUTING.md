@@ -48,7 +48,7 @@ To keep an installation around for inspection:
 | `runtime/uninstall_local.py` | `uninstall` |
 | `runtime/operating_config.py` | `config show`, `set` and `reset` |
 | `runtime/codex_trust.py` | Saved Codex trust for registered projects |
-| `runtime/disclosure.py`, `runtime/tool_privacy.py` | Disclosure checks |
+| `runtime/disclosure.py`, `runtime/tool_privacy.py`, `runtime/shell_reader.py` | Disclosure checks |
 | `runtime/turn_handoff.py` | Hand-off of long Conductor turns |
 | `runtime/migrate_local.py` | `migrate` |
 | `runtime/refresh_context.py` | Optional source refresh and local cleanup |

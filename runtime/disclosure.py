@@ -164,6 +164,21 @@ class RawScanner:
                 if pattern.search(secret_text):
                     raise DisclosureError(category)
         self.secret_tail = secret_text[-4096:]
+        # An index without words has nothing to compare them with, and finding them is most of reading a file.
+        if self.collecting or self.index.words:
+            self._feed_words(data, decoded, final)
+        if final:
+            self.done = True
+            fingerprint = self.hash.hexdigest()
+            if self.size and self.collecting:
+                self.index.files.add(fingerprint)
+            elif self.size and fingerprint in self.index.files:
+                if self.matching:
+                    self.matches.add(('private-file', fingerprint))
+                else:
+                    raise DisclosureError('private-file')
+
+    def _feed_words(self, data: bytes, decoded: str, final: bool) -> None:
         # A chunk of marks alone holds no word and ends the one before it, as its first character does. Another guard's
         # kept index is such a file, many times the size of the notes, and the search for words is most of reading it.
         # Nearly every other chunk shows a letter in its first bytes, so only one that shows none there is looked through.
@@ -186,16 +201,6 @@ class RawScanner:
         elif found & self.index.words:
             raise DisclosureError('private-context')
         self.previous = tokens[-(WINDOW - 1):]
-        if final:
-            self.done = True
-            fingerprint = self.hash.hexdigest()
-            if self.size and self.collecting:
-                self.index.files.add(fingerprint)
-            elif self.size and fingerprint in self.index.files:
-                if self.matching:
-                    self.matches.add(('private-file', fingerprint))
-                else:
-                    raise DisclosureError('private-file')
 
 
 class KeptIndex(BaseModel):
@@ -392,7 +397,7 @@ def build_index(root: Path, memories: Iterable[str] = (), *, source_files: Itera
                 files.add(path)
     for context in roots:
         files.update(context.glob('*.md'))
-        for folder in ('projects', 'customers', 'meetings', 'local'):
+        for folder in ('projects', 'customers', 'meetings', 'source-updates', 'local'):
             directory = context / folder
             if linked(directory):
                 raise DisclosureError('linked-context')

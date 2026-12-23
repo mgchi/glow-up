@@ -817,7 +817,7 @@ class Store:
         self.kept_index = settings_path.with_name(settings_path.name + ".index") / "disclosure-index.json" if settings_path else None
         self.local = self.root / "local"
         if linked_path(self.local):
-            raise ValueError("Private context must be a real directory.")
+            raise FixableError("The folder `local` in the context root is a symlink. Put the folder itself in its place.")
         self.local.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.local, 0o700)
         self.db = self.local / "state.sqlite3"
@@ -849,7 +849,7 @@ class Store:
     @contextlib.contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
         if any(linked_path(Path(str(self.db) + suffix)) for suffix in ("", "-journal", "-wal", "-shm")):
-            raise ValueError("Context database paths cannot be symlinks.")
+            raise FixableError("Context database paths cannot be symlinks.")
         connection = sqlite3.connect(self.db, timeout=5)
         try:
             connection.execute("PRAGMA secure_delete=ON")

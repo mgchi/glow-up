@@ -426,15 +426,68 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn("private-path-egress", answer(tool, **tool_input))
         # A folder of the same name elsewhere is a folder like any other.
         self.assertEqual(answer("Write", file_path=str(self.cwd / kept.parent.name / "made-up.md"), content="made-up"), "")
-        # A link to it is refused as any link is, and the guard follows none to learn where it leads.
+        # A link counts as what it leads to.
         (self.cwd / "link").symlink_to(kept)
+        (self.cwd / "folder").symlink_to(kept.parent)
         (self.cwd / kept.parent.name).symlink_to(kept.parent)
-        for route in (self.cwd / "link", self.cwd / kept.parent.name / kept.name):
-            self.assertIn("linked-file", answer("upload", path=str(route)))
+        for route in (self.cwd / "link", self.cwd / "folder" / kept.name, self.cwd / "folder" / "made-up.md", self.cwd / kept.parent.name / kept.name):
+            self.assertIn("private-path-egress", answer("upload", path=str(route)))
+            self.assertIn("private-path-egress", answer("Read", file_path=str(route)))
         # A client may give the folder it works in by a relative name, and inside the folder a file's name alone reaches it.
         with contextlib.chdir(kept.parent):
             sent = guard(agent_context.disclosure_index(self.store), Path("."), "Bash", {"command": f"cp {kept.name} {self.cwd}"})
         self.assertIn("private-path-egress", sent)
+
+    def test_a_private_context_that_stops_every_call_says_what_to_fix(self) -> None:
+        source, call = self.root / "decisions.md", self.event("PreToolUse", tool_name="Bash", tool_input={"command": "make test"})
+        source.write_text("Made-up decisions.\n")
+        self.store.settings.projects[0].context_sources = [source]
+        self.assertEqual(self.hook_command(call), "")
+        for name in ("linked.md", "customers"):
+            link = self.store.root / name
+            link.symlink_to(self.cwd)
+            refused = self.hook_command(call)
+            self.assertIn("linked-", refused)
+            self.assertIn("is a symlink", refused)
+            link.unlink()
+
+        def printed_by(command: str) -> str:
+            with patch.object(sys, "argv", ["glow-up", "--settings", str(self.settings_path), command]), \
+                    contextlib.redirect_stderr(io.StringIO()) as printed:
+                self.assertEqual(main(), 1)
+            return printed.getvalue()
+
+        def says(*named: str, command: str = "status") -> None:
+            refused = self.hook_command(call)
+            self.assertIn("hook-validation", refused)
+            self.assertIn(f"glow-up {command}", refused)
+            said = printed_by(command)
+            for name in named:
+                self.assertIn(name, said)
+
+        source.unlink()
+        says(str(self.settings_path), "projects.0.context_sources", str(source))
+        source.write_text("Made-up decisions.\n")
+        note = self.store.root / "note.md"
+        note.write_text("Made-up note.\n")
+        note.chmod(0)
+        # An administrator's account reads the file all the same.
+        if not os.access(note, os.R_OK):
+            says(str(note), command="privacy")
+        note.unlink()
+        self.store.local.rename(self.root / "elsewhere")
+        self.store.local.symlink_to(self.root / "elsewhere")
+        says("`local` in the context root is a symlink")
+        self.store.local.unlink()
+        self.store.local.mkdir()
+        self.store.db.symlink_to(self.root / "elsewhere" / self.store.db.name)
+        says("Context database paths cannot be symlinks.")
+        self.store.db.unlink()
+        self.store.local.rmdir()
+        self.store.local.write_text("")
+        says(str(self.store.local))
+        self.settings_path.unlink()
+        self.assertIn(str(self.settings_path), printed_by("status"))
 
     def test_a_word_that_does_not_name_the_index_folder_costs_no_look_at_the_disk(self) -> None:
         # A call can hold thousands of words, and each one is a path it might name.
@@ -451,6 +504,23 @@ class WorkflowTests(unittest.TestCase):
         with_the_folder = resolved()
         index.kept = None
         self.assertEqual(with_the_folder, resolved())
+
+    def test_a_call_that_names_many_files_looks_up_the_private_folders_once(self) -> None:
+        # Claude Code runs a call whose check takes too long, so the time may not grow with both.
+        folders = [self.root / f"private-{number}" for number in range(3)]
+        for folder in folders:
+            folder.mkdir()
+        index = agent_context.disclosure_index(self.store)
+        index.private_roots = folders
+        resolving = Path.resolve
+        with patch.object(Path, "resolve", autospec=True, side_effect=resolving) as resolve:
+            self.assertEqual(guard(index, self.cwd, "Bash", {"command": "other-command " + " ".join(f"notes/{number}.md" for number in range(200))}), "")
+        looked_up = [call.args[0] for call in resolve.call_args_list]
+        self.assertEqual([looked_up.count(folder) for folder in folders], [1, 1, 1])
+        # A folder may lead elsewhere by the next call.
+        folders[0].rmdir()
+        folders[0].symlink_to(self.cwd, target_is_directory=True)
+        self.assertIn("private-path-egress", guard(index, self.cwd, "Bash", {"command": f"other-command {self.cwd}/notes.md"}))
 
     def test_the_index_folder_under_a_privacy_root_is_opened_and_written_as_any_private_file(self) -> None:
         held = self.cwd / "held"
