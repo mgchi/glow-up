@@ -25,10 +25,18 @@ from refresh_health import SOURCE_NAMES, STAGE_MESSAGES, Outcome, Reason, Refres
 ROOT_FILES = ("brief.md", "people.md", "decisions.md", "inbox.md", "sources.md")
 FOLDERS = ("projects", "customers", "meetings", "source-updates")
 MAX_BYTES = 2_000_000
+MAX_FILES = 280
 MAX_FILE_BYTES = 24_000
+# Kept free of meetings for what is added to the inbox while a run works.
+SPARE_BYTES = 50_000
 MEETING_DAYS = 90
 MEETING_COUNT = 160
+# The most topic files a digest holds.
+TOPIC_FILES = {"projects": 40, "customers": 60}
+# Where the model writes the list of sources it found. The rest of sources.md is the user's.
+DISCOVERED = ".cache/discovered.md"
 NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md$")
+DATED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 INBOX_MARKER = re.compile(r"(?m)^<!-- agent-context-refresh:[a-f0-9]{64} -->\n?")
 SOURCE_STAMP = re.compile(r"^> Source coverage through [0-9TZ:-]+ \(checked [0-9TZ:-]+\)\.\n\n")
 
@@ -74,10 +82,25 @@ class SourceFailure(ValueError):
         self.outcomes = outcomes
 
 
+class AgentFailure(ValueError):
+    def __init__(self, message: str, cost: float):
+        super().__init__(message)
+        self.cost = cost
+
+
 class StageFailure(ValueError):
-    def __init__(self, issue: StageIssue):
+    def __init__(self, issue: StageIssue, files: str = ""):
         super().__init__(STAGE_MESSAGES[issue])
         self.issue = issue
+        self.files = files  # For the run's own log. A receipt and a session get the issue alone.
+
+
+class Fault(BaseModel):
+    """A rule that a staged file breaks, worded for the model that wrote the file."""
+    path: str
+    issue: StageIssue
+    detail: str
+    stops: bool = True  # Whether a run may not publish while it stands.
 
 
 class PermissionSettings(BaseModel):
@@ -110,25 +133,30 @@ def allowed_document(relative: str) -> bool:
     return relative in ROOT_FILES or (len(parts) == 2 and parts[0] in FOLDERS and bool(NAME.fullmatch(parts[1])))
 
 
-def snapshot(root: Path) -> Snapshot:
+def check_budget(sizes: list[int], times: int) -> None:
+    if sum(sizes) > times * MAX_BYTES or len(sizes) > times * MAX_FILES:
+        raise StageFailure("size-limit", f"{len(sizes)} with {sum(sizes)} bytes in all")
+
+
+def snapshot(root: Path, times: int = 2) -> Snapshot:
+    """The digest in a folder. The user may have added to it, so more is read than a run publishes, and old notes can make room."""
     documents: list[Document] = []
     paths = [root / name for name in ROOT_FILES]
     for folder in FOLDERS:
         if linked_path(root / folder):
             raise ValueError("Digest folders must be real directories.")
         paths.extend(sorted((root / folder).glob("*.md")))
-    total = 0
+    sizes: list[int] = []
     for path in paths:
         if linked_path(path):
             raise ValueError("Digest files must be regular files.")
         if not path.exists():
             continue
         relative = str(path.relative_to(root))
-        if not allowed_document(relative) or not path.is_file() or path.stat().st_size > 100_000:
+        if not allowed_document(relative) or not path.is_file():
             raise ValueError(f"Unsupported digest file: {relative}")
-        total += path.stat().st_size
-        if total > MAX_BYTES or len(documents) >= 280:
-            raise ValueError("Digest exceeds its storage budget.")
+        sizes.append(path.stat().st_size)
+        check_budget(sizes, times)
         documents.append(Document(path=relative, text=path.read_text(encoding="utf-8")))
     return Snapshot(documents=documents)
 
@@ -173,23 +201,25 @@ def stage_manifest(stage: Path, run_id: str, expected: set[str]) -> SourceManife
 
 
 def staged_digest(stage: Path, before: Snapshot) -> Snapshot:
-    value = snapshot(stage)
-    proposal = stage / ".cache/discovered.md"
-    if not proposal.exists():
-        return value
-    if proposal.stat().st_size > 24000:
-        raise StageFailure("size-limit")
-    content = proposal.read_text(encoding="utf-8")
-    if clean(content, 24001) != content:
-        raise StageFailure("unsafe-content")
+    # New meetings stand beside the old ones until those are pruned.
+    value = snapshot(stage, times=3)
     original = next((item.text for item in before.documents if item.path == "sources.md"), "")
     sources = next((item for item in value.documents if item.path == "sources.md"), None)
-    if sources is None:
+    if sources is None or set(ROOT_FILES) - {item.path for item in value.documents}:
         raise StageFailure("core-file-missing")
+    prefix, marker, discovered = original.partition("## Discovered")
+    proposal = stage / DISCOVERED
+    if not proposal.exists():
+        current, new_marker, _ = sources.text.partition("## Discovered")
+        if not marker and new_marker and prefix and not prefix.endswith("\n"):
+            prefix += "\n"
+        if original and prefix != current:
+            raise StageFailure("pinned-sources")
+        return value
     if sources.text != original:
         raise StageFailure("pinned-sources")
-    prefix, marker, discovered = original.partition("## Discovered")
-    if content != discovered:
+    content = proposal.read_text(encoding="utf-8")
+    if content != discovered.lstrip("\n"):
         if not marker and prefix and not prefix.endswith("\n"):
             prefix += "\n"
         sources.text = prefix + "## Discovered\n" + content.lstrip("\n")
@@ -200,54 +230,101 @@ def line_limit(path: str) -> int:
     return {"brief.md": 80, "sources.md": 200, "inbox.md": 300}.get(path, 150)
 
 
-def over_limits(value: Snapshot) -> list[str]:
-    """Describe each editable digest file above its line or byte cap."""
-    found = []
-    for item in value.documents:
-        lines, size, cap = len(item.text.splitlines()), len(item.text.encode()), line_limit(item.path)
-        if item.path != "sources.md" and (lines > cap or size > MAX_FILE_BYTES):
-            found.append(f"{item.path}: {lines} of {cap} lines, {size} of {MAX_FILE_BYTES} bytes")
+def unsafe(text: str) -> bool:
+    """Whether a text holds what reads as a credential, or as a file for Claude Code to import."""
+    return clean(text, 100_001) != text or bool(re.search(r"(?:^|\s)@[/~.]", text)) or "\x00" in text
+
+
+def dead_links(value: Snapshot, context_root: Path | None) -> set[tuple[str, str]]:
+    names = {item.path for item in value.documents}
+    return {(item.path, name) for item in value.documents for name in local_references(item, context_root) - names
+            if allowed_document(name)}
+
+
+def without_pinned(value: Snapshot) -> Snapshot:
+    """A digest without the part of sources.md that is the user's, which the model may not change."""
+    return Snapshot(documents=[Document(path=item.path, text=item.text.partition("## Discovered")[2].lstrip("\n"))
+                               if item.path == "sources.md" else item for item in value.documents])
+
+
+def measure(text: str) -> tuple[int, int]:
+    """The lines and bytes of a file. The date the runner puts on a note counts against no cap."""
+    text = SOURCE_STAMP.sub("", text, count=1)
+    return len(text.splitlines()), len(text.encode())
+
+
+def over_cap(path: str, text: str) -> bool:
+    lines, size = measure(text)
+    return lines > line_limit(path) or size > MAX_FILE_BYTES
+
+
+def made_larger(before: Snapshot) -> list[str]:
+    """The files and folders over a cap before a run. No run makes one so, so the user did. The inbox is there to be emptied."""
+    texts = {item.path: item.text for item in without_pinned(before).documents}
+    files = [DISCOVERED if path == "sources.md" else path for path, text in texts.items() if path != "inbox.md" and over_cap(path, text)]
+    return files + [folder for folder, most in TOPIC_FILES.items() if sum(path.startswith(folder + "/") for path in texts) > most]
+
+
+def faults(before: Snapshot, after: Snapshot, context_root: Path | None, config: RefreshSettings) -> list[Fault]:
+    """Each rule broken by what the model changed. What it left alone is the user's, or was checked before."""
+    before, after = without_pinned(before), without_pinned(after)
+    old, new = ({item.path: item.text for item in value.documents} for value in (before, after))
+    held = {line for text in old.values() for line in text.splitlines()}
+    found: list[Fault] = []
+    for path, text in new.items():
+        name = DISCOVERED if path == "sources.md" else path
+        written = [(number, row) for number, row in enumerate(text.splitlines(), 1) if row not in held]
+        (lines, size), (earlier_lines, earlier_size) = measure(text), measure(old.get(path, ""))
+        if lines > max(line_limit(path), earlier_lines) or size > max(MAX_FILE_BYTES, earlier_size):
+            detail = f"{lines} of {line_limit(path)} lines, {size} of {MAX_FILE_BYTES} bytes"
+            if over_cap(path, old.get(path, "")):
+                places = ", ".join(str(number) for number, _ in written[:40])
+                detail = (f"{lines} lines and {size} bytes, where it held {earlier_lines} and {earlier_size} before this run and may hold no more. "
+                          "Move text that this run " + (f"wrote, such as line {places}," if places else "put there") + " to another file")
+            found.append(Fault(path=name, issue="size-limit", detail=detail))
+        if unsafe("\n".join(row for _, row in written)):
+            places = [str(number) for number, row in written if unsafe(row)][:20]
+            found.append(Fault(path=name, issue="unsafe-content",
+                               detail=("line " + ", ".join(places) if places else "a passage") + " reads as a credential or a file import"))
+    room = MAX_FILES - sum(not path.startswith("meetings/") for path in new)
+    for folder, most in (*TOPIC_FILES.items(), ("meetings", min(config.meeting_count, room))):
+        count, earlier = (sum(path.startswith(folder + "/") for path in paths) for paths in (new, old))
+        most = max(most, earlier)
+        if count > most:
+            detail = f"{count} files, where {most} is the most"
+            if folder == "meetings":
+                # The ones that no file links to are gone already.
+                detail += f". Turn the links to the {count - most} oldest into plain text that says what matters"
+            found.append(Fault(path=folder, issue="size-limit", detail=detail))
+    for path, name in sorted(dead_links(after, context_root) - dead_links(before, context_root)):
+        # Only the note of a source with news is the model's to change.
+        if not path.startswith("source-updates/") or new[path] != old.get(path):
+            found.append(Fault(path=DISCOVERED if path == "sources.md" else path, issue="broken-reference",
+                               detail=f"links to {name}, which is not there"))
     return found
 
 
-def validate_documents(value: Snapshot, before: Snapshot, context_root: Path | None, config: RefreshSettings) -> Snapshot:
-    old = {item.path: item.text for item in before.documents}
-    contents = {item.path: item.text for item in value.documents}
-    if set(ROOT_FILES) - contents.keys():
-        raise StageFailure("core-file-missing")
-    if "sources.md" in old:
-        prefix, marker, _ = old["sources.md"].partition("## Discovered")
-        current, new_marker, _ = contents["sources.md"].partition("## Discovered")
-        if not marker and new_marker and prefix and not prefix.endswith("\n"):
-            prefix += "\n"
-        if prefix != current:
-            raise StageFailure("pinned-sources")
-    for item in value.documents:
-        if clean(item.text, 100_001) != item.text:
-            raise StageFailure("unsafe-content")
-        if len(item.text.splitlines()) > line_limit(item.path) or len(item.text.encode()) > MAX_FILE_BYTES:
-            raise StageFailure("size-limit")
-        if re.search(r"(?:^|\s)@[/~.]", item.text) or "\x00" in item.text:
-            raise StageFailure("unsafe-content")
-    if len([name for name in contents if name.startswith("projects/")]) > 40:
-        raise ValueError("Project context needs consolidation to 40 files.")
-    if len([name for name in contents if name.startswith("customers/")]) > 60:
-        raise ValueError("Customer context needs consolidation to 60 files.")
-    return retain_meetings(value, context_root=context_root, days=config.meeting_days, count=config.meeting_count)
+def source_outcomes(manifest: SourceManifest, stage: Path) -> dict[SourceName, Outcome]:
+    """What came of each source. One that had news and left no note was not read in full."""
+    outcomes = {item.source: {"error": "failed", "partial": "truncated"}.get(item.status, item.status) for item in manifest.sources}
+    for name, outcome in outcomes.items():
+        note = stage / f"source-updates/{name}.md"
+        if outcome == "ok" and not (note.exists() and note.read_text(encoding="utf-8").strip()):
+            outcomes[name] = "truncated"
+    return outcomes
 
 
 def validate_stage(stage: Path, before: Snapshot, run_id: str, context_root: Path | None = None,
                    *, config: RefreshSettings | None = None) -> Snapshot:
     config = config or RefreshSettings()
-    expected = config.enabled_sources()
-    manifest = stage_manifest(stage, run_id, expected)
-    statuses = {item.source: item.status for item in manifest.sources}
-    good = {name for name, status in statuses.items() if status in {"ok", "empty"}}
-    if not good:
+    outcomes = source_outcomes(stage_manifest(stage, run_id, config.enabled_sources()), stage)
+    if not {"ok", "empty"} & set(outcomes.values()):
         raise ValueError("No enabled source completed collection.")
-    staged = staged_digest(stage, before)
-    validate_documents(staged, before, context_root, config)
-    return assemble_digest(initial_digest(before), staged, statuses, good == expected, context_root, config)
+    after, broken, _ = assemble_digest(initial_digest(before), staged_digest(stage, before), outcomes, set(outcomes.values()) <= {"ok", "empty"}, context_root, config)
+    for fault in broken:
+        if fault.stops:
+            raise StageFailure(fault.issue, fault.path)
+    return after
 
 
 def local_references(document: Document, context_root: Path | None = None) -> set[str]:
@@ -255,7 +332,10 @@ def local_references(document: Document, context_root: Path | None = None) -> se
     targets.extend(re.findall(r"(?m)^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)", document.text))
     references: set[str] = set()
     for target in targets:
-        url = urlsplit(target.strip("<>"))
+        try:
+            url = urlsplit(target.strip("<>"))
+        except ValueError:
+            continue  # A placeholder such as https://[your-domain]/.
         if url.scheme or url.netloc:
             continue
         path = unquote(url.path)
@@ -292,24 +372,25 @@ def reference_closure(roots: set[str], references: dict[str, set[str]]) -> set[s
     return visited
 
 
+def too_old(path: str, days: int, today: dt.date | None = None) -> bool:
+    """Whether a meeting's name starts with a date over `days` ago. One that starts with no date tells nothing of its age."""
+    cutoff = ((today or dt.date.today()) - dt.timedelta(days=days)).isoformat()
+    return bool(DATED.match(Path(path).name)) and Path(path).name[:10] < cutoff
+
+
 def retain_meetings(value: Snapshot, today: dt.date | None = None, *, context_root: Path | None = None,
                     days: int = MEETING_DAYS, count: int = MEETING_COUNT) -> Snapshot:
-    cutoff = ((today or dt.date.today()) - dt.timedelta(days=days)).isoformat()
+    """The digest with each meeting that it links to, and the newest of the others that there is room for."""
     references = {item.path: local_references(item, context_root) for item in value.documents}
-    meetings = {item.path for item in value.documents if item.path.startswith("meetings/")}
+    sizes = {item.path: len(item.text.encode()) for item in value.documents}
+    meetings = {name for name in sizes if name.startswith("meetings/")}
     keep = reference_closure(references.keys() - meetings, references)
-    if len(keep & meetings) > count:
-        raise ValueError(f"Consolidate old meeting references before exceeding {count} meetings.")
-    for name in sorted(meetings, reverse=True):
-        if Path(name).name[:10] < cutoff:
-            continue
-        candidate = keep | reference_closure({name}, references)
-        if len(candidate & meetings) <= count:
+    dated = {name for name in meetings if DATED.match(Path(name).name)}
+    for name in [*sorted(meetings - dated), *sorted(dated, reverse=True)]:
+        candidate = (keep | reference_closure({name}, references)) & sizes.keys()
+        if (not too_old(name, days, today) and len(candidate & meetings) <= count and len(candidate) <= MAX_FILES
+                and sum(sizes[path] for path in candidate) <= MAX_BYTES - SPARE_BYTES):
             keep = candidate
-    for name in keep & references.keys():
-        missing = references[name] - references.keys()
-        if missing:
-            raise StageFailure("broken-reference")
     return Snapshot(documents=[item for item in value.documents if item.path in keep])
 
 
@@ -332,7 +413,8 @@ def recover(root: Path) -> bool:
         if commit.run_id == transaction.run_id:
             path.unlink()
             return True
-    current = {item.path: item.text for item in snapshot(root).documents}
+    # Stopped halfway, a publication leaves files of both digests.
+    current = {item.path: item.text for item in snapshot(root, times=3).documents}
     before = {item.path: item.text for item in transaction.before.documents}
     after = {item.path: item.text for item in transaction.after.documents}
     restored: list[Document] = []
@@ -363,6 +445,7 @@ def publish(root: Path, before: Snapshot, staged: Snapshot, run_id: str, receipt
         inbox.text = merge_inbox(old.get("inbox.md", ""), inbox.text, live.get("inbox.md", ""))
         # A unique prefix distinguishes an applied inbox rewrite during recovery.
         inbox.text = f"<!-- agent-context-refresh:{digest(run_id)} -->\n" + INBOX_MARKER.sub("", inbox.text)
+        check_budget([len(item.text.encode()) for item in documents], 1)
         after = Snapshot(documents=documents)
         names = {item.path for item in after.documents} | live.keys()
         transaction = Transaction(run_id=run_id, before=current, after=after, commits_coverage=receipt is not None)
@@ -535,7 +618,7 @@ def run_agent(stage: Path, tools_root: Path, prompt: str, budget: float, timeout
                 raise
     result = AgentResult.model_validate_json(stdout_path.read_text())
     if rc or result.is_error or result.subtype != "success":
-        raise ValueError(f"Refresh agent failed: exit={rc}, subtype={result.subtype}")
+        raise AgentFailure(f"Refresh agent failed: exit={rc}, subtype={result.subtype}", result.total_cost_usd)
     return result
 
 
@@ -576,21 +659,26 @@ def source_windows(config: RefreshSettings, now: float, previous: RefreshState |
         sources[name] = old.model_copy(update={"status": "disabled", "since": start})
         if name in config.enabled_sources():
             sources[name].status = "unknown"
-            windows[name] = (start, min(now, start + limit))
+            # On a schedule as long as the limit each run would end just short of now, so a rest of under a day is read too.
+            windows[name] = (start, now if now - start < limit + 86400 else start + limit)
     return sources, windows
 
 
-def trim_prompt(stage: Path, run_id: str, excess: list[str]) -> str:
-    return (f"Run ID: {run_id}\nStaging directory: {stage}\nThese staged digest files exceed a size cap:\n" + "\n".join(excess)
-            + "\nShorten each listed file to about four fifths of both caps and no further. Condense the oldest entries first "
-            "and merge repeated items; leave recent entries as they are and keep dates and source links. "
+def mend_prompt(stage: Path, run_id: str, broken: list[Fault]) -> str:
+    return (f"Run ID: {run_id}\nStaging directory: {stage}\nThese staged digest files break a rule, so nothing is published yet:\n"
+            + "\n".join(f"{fault.path}: {fault.detail}" for fault in broken)
+            + "\nWhere a line above says what to do, do that. Shorten each other file that is over a cap to about four fifths of both caps and no further. "
+            "Condense the oldest entries first and merge repeated items; leave recent entries as they are and keep dates and source links. "
+            "With too many files in projects or customers, move the text of a new file into an older one, empty the new one and take out or change the links to it. "
+            "Reword each line that reads as a credential or a file import, so that it says the same without that text. "
+            "For a link to a file that is not there, write the file or turn the link into plain text. "
             "Leave every other file unchanged.")
 
 
-def refresh_prompt(stage: Path, tools: Path, run_id: str, mode: str, now: float, available: set[str], windows: dict) -> str:
+def refresh_prompt(stage: Path, tools: Path, run_id: str, mode: str, now: float, available: set[str], windows: dict,
+                   behind: list[str], larger: list[str], config: RefreshSettings) -> str:
     schedule = "\n".join(f"{name}: {utc_stamp(windows[name][0])} through {utc_stamp(windows[name][1])}"
                          for name in sorted(available))
-    source_only = available != set(windows) or any(windows[name][1] < now for name in available)
     example = {"run_id": run_id, "sources": [{"source": name, "status": "empty"} for name in sorted(available)]}
     return (f"Now: {utc_stamp(now)}\nMode: {mode}\nRun ID: {run_id}\nStaging directory: {stage}\n"
             + (tools / "prompt.md").read_text()
@@ -603,12 +691,25 @@ def refresh_prompt(stage: Path, tools: Path, run_id: str, mode: str, now: float,
             "For every ok source write source-updates/<source>.md, a concise rolling note with dated, linked "
             "facts and earlier still-relevant evidence from its staged note. Merge overlap by source link. "
             "Keep these notes self-contained and use external source links. Preserve previous fact dates. "
-            "The runner adds the source coverage timestamp. "
-            "Keep sources.md read-only. For a full digest, place discovered-source section updates in .cache/discovered.md. "
+            "The runner adds the source coverage timestamp. It drops a change to the note of any other source. "
+            f"Keep sources.md read-only. Place discovered-source section updates in {DISCOVERED}. "
             "The runner combines that section with the protected original source definitions. "
-            + ("This is a source-only pass. Write only source-status.json and the verified source notes." if source_only else
-               "Update the combined digest from verified information in brief.md, people.md, decisions.md, inbox.md, "
-               "or individual Markdown files under projects, customers, and meetings.")
+            "Update the combined digest from verified information in brief.md, people.md, decisions.md, inbox.md, "
+            "or individual Markdown files under projects, customers, and meetings. "
+            "The source notes may hold facts that the digest does not have yet. "
+            "Name each file with letters, digits, dots, dashes and underscores, start the name of a meeting's file with its date "
+            "(YYYY-MM-DD), and link only to digest files that exist. "
+            f"Keep brief.md within {line_limit('brief.md')} lines, inbox.md within {line_limit('inbox.md')}, "
+            f"{DISCOVERED} within {line_limit('sources.md')}, every other file within {line_limit('')}, each file within {MAX_FILE_BYTES} bytes, "
+            f"and the whole digest within {MAX_FILES} files and {MAX_BYTES - SPARE_BYTES} bytes. "
+            f"Keep at most {' and '.join(f'{most} files in {folder}' for folder, most in TOPIC_FILES.items())}. To retire one, empty it and take out the links to it. "
+            + (f"These were over a cap before this run, and the user may have made them so: {', '.join(larger)}. "
+               "Cut nothing there only to reach the cap. Keep them up to date and no larger than they are, and put what does not fit in other files. " if larger else "")
+            + f"The runner takes a meeting's file out {config.meeting_days} days after the date in its name unless another digest file links to it, "
+            f"and keeps at most {config.meeting_count}, the newest first. When digest files would link to more, turn the link to the oldest into plain text that says what matters, one for each file you add. "
+            "When a source cannot be read in full, keep what the digest already says from it, with its dates, and update the rest. "
+            "No project or customer file leaves the digest in such a run, so merge none."
+            + (f" Sources not up to date in this run: {', '.join(behind)}." if behind else "")
             + "\nManifest structure (replace the example statuses with observed outcomes): " + json.dumps(example))
 
 
@@ -619,30 +720,50 @@ def initial_digest(before: Snapshot) -> Snapshot:
     return Snapshot(documents=[*before.documents, *missing])
 
 
-def assemble_digest(before: Snapshot, staged: Snapshot, statuses: dict, full: bool,
-                    root: Path | None, config: RefreshSettings, *, windows: dict | None = None, checked_at: float = 0) -> Snapshot:
-    # With incomplete coverage there is no reliable attribution for text in an
-    # older blended brief. Preserve it verbatim and publish only verified source notes.
-    baseline = staged if full else before
-    docs = {item.path: item for item in baseline.documents if not item.path.startswith("source-updates/")}
-    notes = {item.path: item for item in staged.documents if item.path.startswith("source-updates/")}
-    for item in before.documents:
-        if item.path.startswith("source-updates/"):
+def assemble_digest(before: Snapshot, staged: Snapshot, outcomes: dict[SourceName, Outcome], complete: bool, root: Path | None,
+                    config: RefreshSettings, *, windows: dict | None = None, checked_at: float = 0) -> tuple[Snapshot, list[Fault], list[str]]:
+    """The digest as the model left it, the rules it breaks and the files that left. Until every source is read to date, no topic file leaves."""
+    read = {f"source-updates/{name}.md": name for name, outcome in outcomes.items() if outcome == "ok"}
+    # A core file stays, and so does the note of a source that has no news or was not read.
+    docs = {item.path: item for item in before.documents if item.path not in read
+            and (not complete or item.path in ROOT_FILES or item.path.startswith("source-updates/"))}
+    earlier = {item.path: item.text for item in before.documents}
+    for item in staged.documents:
+        if item.path.startswith("source-updates/") and item.path not in read:
+            continue
+        # The model has no way to delete a file, so a topic file it emptied is one it retires. The inbox is there to be emptied.
+        if item.text.strip() or item.path == "inbox.md" or (item.path not in read and item.text == earlier.get(item.path)):
             docs[item.path] = item
-    for name, status in statuses.items():
-        if status == "ok":
-            path = f"source-updates/{name}.md"
-            if path not in notes or not notes[path].text.strip():
-                raise StageFailure("source-note-missing")
-            docs[path] = notes[path]
-            if windows is not None:
-                stamp = f"> Source coverage through {utc_stamp(windows[name][1])} (checked {utc_stamp(checked_at)}).\n\n"
-                docs[path] = Document(path=path, text=stamp + SOURCE_STAMP.sub("", notes[path].text, count=1))
-    result = Snapshot(documents=list(docs.values()))
-    checked = validate_documents(result, before, root, config)
-    # Retention is applied to a complete synthesis; a partial pass must not
-    # prune a previous meeting because its source could not be consulted.
-    return checked if full else result
+    for path in read:
+        if path not in docs:
+            raise StageFailure("source-note-missing", path)
+    # A meeting's age hangs on no source. Pruned only once every source is read, a digest would fill up while one is away.
+    after = retain_meetings(Snapshot(documents=list(docs.values())), context_root=root, days=config.meeting_days, count=config.meeting_count)
+    staying = {item.path for item in after.documents}
+    # A source read late gives meetings that are past their days already, with a day on either side for the time zone.
+    oldest = max([config.meeting_days, *(int((checked_at - windows[name][0]) // 86400) + 2 for name, outcome in outcomes.items()
+                                         if windows and outcome in {"ok", "truncated"})])
+    dated = [Path(path).name for path in staying if path.startswith("meetings/") and DATED.match(Path(path).name)]
+    lost: list[Fault] = []
+    for path in sorted(docs.keys() - staying):
+        # What the model just wrote is worth one pass to give it a place. With none the note leaves, and the run goes on.
+        if docs[path].text == earlier.get(path):
+            continue
+        if too_old(path, oldest):
+            detail = (f"its name starts with a date over {config.meeting_days} days ago and no file links to it, so it would leave the digest now. "
+                      "Link to it, write it again under the right date, or move its text to another file, and empty what you replace")
+        elif not too_old(path, config.meeting_days) and any(name < Path(path).name for name in dated):
+            detail = ("older meetings leave no room for it, so it would leave the digest now. Turn the link to the oldest of them "
+                      "into plain text that says what matters, or move its text to another file and empty it")
+        else:
+            continue
+        lost.append(Fault(path=path, issue="broken-reference", detail=detail, stops=False))
+    broken = faults(before, after, root, config) + lost
+    # The date goes on last, because a fault names a line by its number in the file the model wrote.
+    stamps = {path: f"> Source coverage through {utc_stamp(windows[name][1])} (checked {utc_stamp(checked_at)}).\n\n" for path, name in read.items() if windows}
+    documents = [Document(path=item.path, text=stamps[item.path] + SOURCE_STAMP.sub("", item.text, count=1)) if item.path in stamps else item
+                 for item in after.documents]
+    return Snapshot(documents=documents), broken, sorted((earlier.keys() | docs.keys()) - staying)
 
 
 def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSettings | None = None,
@@ -688,7 +809,7 @@ def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSet
                 base = initial_digest(before)
                 apply_snapshot(stage, base, set())
                 original_sources = next(item.text for item in base.documents if item.path == "sources.md")
-                atomic_text(stage / ".cache/discovered.md", original_sources.partition("## Discovered")[2])
+                atomic_text(stage / DISCOVERED, original_sources.partition("## Discovered")[2].lstrip("\n"))
                 (stage / "source-updates").mkdir(exist_ok=True, mode=0o700)
                 if "github" in enabled:
                     reason = "source"
@@ -704,49 +825,67 @@ def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSet
                         sources["github"].status = "failed"
                 if not available:
                     raise SourceFailure({}, "No enabled source is available.")
-                prompt = refresh_prompt(stage, tools_root, run_id, mode, started, available, windows)
+                behind = sorted(name for name in enabled if sources[name].through and (name not in available or windows[name][1] < started))
+                prompt = refresh_prompt(stage, tools_root, run_id, mode, started, available, windows, behind, made_larger(base), config)
                 reason = "agent"
                 result = run_agent(stage, tools_root, prompt, budget, timeout, logs / f"{run_id}.json",
                                    logs / f"{run_id}.err", active=active, model=config.model)
                 reason = "validation"
                 manifest = stage_manifest(stage, run_id, available)
-                staged = staged_digest(stage, base)
-                excess = over_limits(staged)
-                if excess and result.total_cost_usd < budget:
-                    # A model cannot measure the files it writes, so one bounded pass trims them.
-                    reason = "agent"
-                    try:
-                        trimmed = run_agent(stage, tools_root, trim_prompt(stage, run_id, excess), budget - result.total_cost_usd,
-                                            timeout, logs / f"{run_id}-trim.json", logs / f"{run_id}-trim.err",
-                                            active=active, model=config.model)
-                        result.total_cost_usd += trimmed.total_cost_usd
-                    except ValueError:
-                        pass  # Validation reports the size limit.
-                    reason = "validation"
-                    staged = staged_digest(stage, base)
-                validate_documents(staged, base, root, config)
-                outcomes = {item.source: {"error": "failed", "partial": "truncated"}.get(item.status, item.status)
-                            for item in manifest.sources}
-                for name, outcome in outcomes.items():
-                    if outcome not in {"ok", "empty"}:
-                        sources[name].status = outcome
+                outcomes = source_outcomes(manifest, stage)
                 good = {name for name, outcome in outcomes.items() if outcome in {"ok", "empty"}}
+                for name in outcomes.keys() - good:
+                    sources[name].status = outcomes[name]
                 if not good:
                     raise SourceFailure({}, "No enabled source completed collection.")
-                full = good == enabled and all(windows[name][1] >= started for name in good)
-                after = assemble_digest(base, staged, outcomes, full, root, config, windows=windows, checked_at=started)
                 committed = {name: source.model_copy() for name, source in sources.items()}
                 for name in good:
                     committed[name] = SourceHealth(status=outcomes[name], last_success=started,
                                                    through=windows[name][1], since=windows[name][0])
-                state = RefreshState(run_id=run_id, status="succeeded" if full else "partial", started=started,
+                for name in outcomes.keys() - good:
+                    # It gave a part, so the digest may hold some of what it says. Its days are read again from the first.
+                    if outcomes[name] == "truncated" and not committed[name].through:
+                        committed[name].through = windows[name][0]
+                # The digest holds nothing from a source that never gave a thing, so one that is not set up holds nothing back.
+                complete = all(committed[name].through >= started for name in enabled if committed[name].through)
+
+                def proposed() -> tuple[Snapshot, list[Fault], list[str]]:
+                    return assemble_digest(base, staged_digest(stage, base), outcomes, complete, root, config,
+                                           windows=windows, checked_at=started)
+
+                after, broken, left = proposed()
+                stopping = [fault for fault in broken if fault.stops]
+                if broken and result.total_cost_usd < budget:
+                    # A model cannot measure the files it writes, so one bounded pass mends them.
+                    try:
+                        mended = run_agent(stage, tools_root, mend_prompt(stage, run_id, broken), budget - result.total_cost_usd,
+                                           timeout, logs / f"{run_id}-mend.json", logs / f"{run_id}-mend.err",
+                                           active=active, model=config.model)
+                        result.total_cost_usd += mended.total_cost_usd
+                        second = proposed()
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        # It may have stopped between taking text out of one file and putting it in another.
+                        if stopping and isinstance(error, StageFailure):
+                            raise
+                        if isinstance(error, AgentFailure):
+                            result.total_cost_usd += error.cost
+                    else:
+                        still = [fault for fault in second[1] if fault.stops]
+                        # What could be published before the pass still can be.
+                        if stopping or not still:
+                            (after, broken, left), stopping = second, still
+                if stopping:
+                    # The model may have moved text from one file to another, so all of its files are published or none.
+                    raise StageFailure(stopping[0].issue, ", ".join(sorted({fault.path for fault in stopping})))
+                state = RefreshState(run_id=run_id, status="succeeded" if complete else "partial", started=started,
                                      completed=time.time(), since=since, mode=mode, sources=committed)
                 reason = "publication"
                 publish(root, before, after, run_id, receipt=state)
-            if full:
+            if complete:
                 save_model(root / "local/refresh/success.json", state)
             save_model(latest, state)
-            print(f"Context refresh {state.status}: {run_id}, cost=${result.total_cost_usd:.2f}")
+            print(f"Context refresh {state.status}: {run_id}, cost=${result.total_cost_usd:.2f}"
+                  + (f". Files that left: {', '.join(left)}" if left else ""))
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             if isinstance(error, SourceFailure):
                 reason = "source"
@@ -760,8 +899,8 @@ def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSet
             messages = [f"Context refresh failed during {reason}."]
             if details:
                 messages.append(f"Source status: {details}.")
-            if state.issue:
-                messages.append(STAGE_MESSAGES[state.issue])
+            if isinstance(error, StageFailure):
+                messages.append(STAGE_MESSAGES[error.issue] + (f" Files: {error.files}." if error.files else ""))
             print(" ".join([*messages, "Check glow-up status for the refresh project."]))
             raise
 

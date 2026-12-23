@@ -25,7 +25,7 @@ STAGE_MESSAGES = {
 }
 ACTIONS = {
     "needs-sign-in": "sign in to the connector and retry",
-    "unavailable": "check the connector configuration and retry",
+    "unavailable": "check that the connector is set up and still offers the tools you allow, then retry",
     "truncated": "check the source result limit and retry",
     "failed": "check the source and retry",
 }
@@ -96,7 +96,7 @@ def summarize(latest: RefreshState | None, success: RefreshState | None, now: fl
                        else f"last attempt failed ({health.reason}); check the refresh job")
     elif health.status == "partial":
         date = dt.datetime.fromtimestamp(last, dt.timezone.utc).date() if last else "unknown"
-        notices.append(f"read the dated source updates; last full digest {date}")
+        notices.append(f"last complete refresh {date}")
     if last and now - last > stale_hours * 3600:
         notices.append(f"last full success {health.age_hours:g} hours ago")
     if notices:

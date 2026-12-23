@@ -49,14 +49,14 @@ These apply only if you turn on the [optional source refresh](refresh.md).
 | `refresh.github_user` | none | GitHub user whose work to follow |
 | `refresh.github_inventory_limit` | 2000 | Most open pull requests to list |
 | `refresh.model` | sonnet | Model for the refresh and its gatherers |
-| `refresh.stale_after_hours` | 26 | Hours before `status` warns that the digest is old |
+| `refresh.stale_after_hours` | 26 | Hours after the last full success before `status` warns |
 | `refresh.bootstrap_days` | 14 | How many days back the first run starts |
-| `refresh.max_window_days` | 7 | Most days of history one run reads per source, the first run included |
-| `refresh.bootstrap_budget_usd` | 40 | Spend cap for the first run, in US dollars |
+| `refresh.max_window_days` | 7 | Most days of history one run reads per source, the first run included. Under a day more is read with them |
+| `refresh.bootstrap_budget_usd` | 40 | Spend cap for each run until one publishes, in US dollars |
 | `refresh.incremental_budget_usd` | 10 | Spend cap for each later run, in US dollars |
-| `refresh.bootstrap_timeout` | 5400 | Seconds the first run may take |
-| `refresh.incremental_timeout` | 2400 | Seconds each later run may take |
-| `refresh.meeting_days` | 90 | Days to keep meeting notes |
+| `refresh.bootstrap_timeout` | 5400 | Seconds the model may take in each run until one publishes, and as many again to mend files |
+| `refresh.incremental_timeout` | 2400 | Seconds the model may take in each later run, and as many again to mend files |
+| `refresh.meeting_days` | 90 | Days to keep a meeting note, from the date its name starts with |
 | `refresh.meeting_count` | 160 | Most meeting notes kept |
 | `refresh.sources.<name>.enabled` | true | Use this source: `slack`, `linear`, `notion`, `granola` or `github` |
 | `refresh.sources.<name>.mcp_server` | slack, linear-server, notion, granola | MCP server name for the source. GitHub uses the `gh` CLI |
