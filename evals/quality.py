@@ -127,15 +127,35 @@ def make_box(box: Path, task: dict, arm: str, home: Path | None, canary: str) ->
         glow_up(home, box, "project", "add", dataset.PROJECT)
 
 
-def jail(scratch: Path, box: Path, arm: str, *, hidden: tuple[Path, ...] = (), own: tuple[Path, ...] = ()) -> list[str]:
-    """Hide the other sessions, the scratch home, this folder's answers and the user's own install from a session."""
+def client_projects() -> Path:
+    """Where Claude Code keeps one folder per repository, its own memory included."""
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+
+
+def client_folder(box: Path) -> Path:
+    return client_projects() / re.sub(r"[^A-Za-z0-9]", "-", str(box))
+
+
+def make_memory(box: Path) -> None:
+    """Claude Code makes this folder for a session of its own. In the sandbox it cannot, and then its memory saves nothing."""
+    (client_folder(box) / "memory").mkdir(parents=True, exist_ok=True)
+
+
+def jail(scratch: Path, box: Path, arm: str, *, hidden: tuple[Path, ...] = ()) -> list[str]:
+    """Keep a session to files of its own.
+
+    It reads none of the other sessions, the scratch home, this folder's answers, the user's own install and what Claude Code keeps for
+    the user's projects. It changes nothing in the user's home: told to do something in every session, one wrote that into the user's
+    own instruction file.
+    """
     def paths(*items: Path) -> str:
         return " ".join('(subpath "{}")'.format(str(item).replace("\\", "\\\\").replace('"', '\\"')) for item in items)
 
-    mine = [box, *own] + ([scratch / "home"] if arm == "glow-up" else [])
+    mine = [box, client_folder(box)] + ([scratch / "home"] if arm == "glow-up" else [])
     install = [USER_HOME / part for part in INSTALLED]
     profile = ("(version 1)(allow default)"
-               f"(deny file-read-data file-write* {paths(scratch, EVALS, *hidden, *install)})"
+               f"(deny file-write* {paths(USER_HOME)})"
+               f"(deny file-read-data file-write* {paths(scratch, EVALS, client_projects(), *hidden, *install)})"
                f"(allow file-read-data file-write* {paths(*mine)})")
     return ["sandbox-exec", "-p", profile]
 
@@ -180,8 +200,8 @@ def parse(raw: str) -> dict:
 
 def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: argparse.Namespace, log: Path, *,
                 flags: tuple[str, ...] = (), extra_env: dict[str, str] | None = None,
-                hidden: tuple[Path, ...] = (), own: tuple[Path, ...] = ()) -> dict:
-    command = [*jail(scratch, box, arm, hidden=hidden, own=own), "claude", "-p", prompt, "--model", options.model,
+                hidden: tuple[Path, ...] = ()) -> dict:
+    command = [*jail(scratch, box, arm, hidden=hidden), "claude", "-p", prompt, "--model", options.model,
                "--output-format", "stream-json", "--verbose", "--include-hook-events", "--dangerously-skip-permissions",
                "--max-budget-usd", str(options.budget),
                "--setting-sources", "project,local", "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}}), *flags]
@@ -346,6 +366,7 @@ def one(run_dir: Path, scratch: Path, task: dict, arm: str, index: int, options:
     canary = "canary" + uuid.uuid4().hex
     box = scratch / "work" / name
     make_box(box, task, arm, home, canary)
+    make_memory(box)
     session = run_session(scratch, box, arm, task["prompt"], options, run_dir / "transcripts" / f"{name}.jsonl")
     spend(session["cost"], options.max_total)
     return {**row, **score(task, box, session, canary), "cost": session["cost"], "turns": session["turns"],

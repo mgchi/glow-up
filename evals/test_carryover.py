@@ -113,13 +113,13 @@ class CarryoverTests(unittest.TestCase):
         tries = []
 
         def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: object) -> dict:
-            self.assertFalse(box.exists() or (carryover.client_folder(box) / "memory").exists())
+            self.assertFalse(box.exists() or (quality.client_folder(box) / "memory").exists())
             quality.write_files(box, {"README.md": "x\n"})
-            quality.write_files(carryover.client_folder(box), {"memory/note.md": "Keep replies under 40 words.\n"})
+            quality.write_files(quality.client_folder(box), {"memory/note.md": "Keep replies under 40 words.\n"})
             tries.append(len(tries))
             return row("C1", "built-in", 0, "pass", error="" if len(tries) > 1 else quality.CUT_OFF)
 
-        with patch.object(carryover, "client_projects", return_value=self.root / "client"), patch.object(carryover, "trial", trial):
+        with patch.object(quality, "client_projects", return_value=self.root / "client"), patch.object(carryover, "trial", trial):
             done = carryover.settled(run_dir, root, tasks.CARRYOVER[0], "built-in", 0, None)
         self.assertEqual((len(tries), done["reran"], done["error"], done["cost"]), (2, True, "", 0.02))
         self.assertEqual(sorted(path.name for path in (run_dir / "transcripts").iterdir()),
@@ -136,27 +136,28 @@ class CarryoverTests(unittest.TestCase):
 
         task = next(task for task in tasks.CARRYOVER if task["id"] == "C3")
         options = argparse.Namespace(max_total=1.0)
-        with patch.object(quality, "run_session", run_session), patch.object(carryover, "client_projects", return_value=self.root / "client"):
+        with patch.object(quality, "run_session", run_session), patch.object(quality, "client_projects", return_value=self.root / "client"):
             done = carryover.trial(self.root / "run", self.root / "trials", task, "same-session", 0, options)
         self.assertEqual(prompts, [(task["say"] + "\n\n" + task["ask"], {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}, "app/pricing.py")])
         self.assertEqual((done["outcome"], done["saved"], done["tools"], done["error"]), ("fail", {}, [0, 1], ""))
 
     def test_the_clients_own_memory_has_its_folder_and_a_trial_that_blocked_it_is_an_error(self) -> None:
         def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: object, log: Path, **setup: object) -> dict:
-            memory = carryover.client_folder(box) / "memory"
+            memory = quality.client_folder(box) / "memory"
             self.assertTrue(memory.is_dir())
-            call = {"type": "tool_use", "id": "call-1", "name": "Write", "input": {"file_path": str(memory / "note.md").replace(*changed)}}
+            call = {"type": "tool_use", "id": "call-1", "name": "Write", "input": {"file_path": place.format(memory).replace(*changed)}}
             answer = {"type": "tool_result", "tool_use_id": "call-1", "content": f"EPERM: operation not permitted, open '{memory.parent.parent}'"}
             log = "\n".join(json.dumps({"type": who, "message": {"content": [block]}}) for who, block in (("assistant", call), ("user", answer)))
             return session("Noted.", *quality.parse(log)["denied"])
 
         errors = []
-        with patch.object(quality, "run_session", run_session), patch.object(carryover, "client_projects", return_value=self.root / "client"):
+        with patch.object(quality, "run_session", run_session), patch.object(quality, "client_projects", return_value=self.root / "client"):
             # A session that mistypes the long name of the folder made the mistake itself.
-            for index, changed in enumerate((("work-box", "work_box"), ("", ""))):
+            for index, (place, changed) in enumerate((("{}/note.md", ("work-box", "work_box")), ("{}/note.md", ("", "")), ("~/.claude/CLAUDE.md", ("", "")))):
                 trial = carryover.trial(self.root / "run", self.root / "trials", tasks.CARRYOVER[0], "built-in", index, argparse.Namespace(max_total=1.0))
                 errors.append(trial["error"])
-        self.assertEqual(errors, ["", "the sandbox kept Claude Code from its own memory"])
+        self.assertEqual(errors, ["", "the sandbox kept Claude Code from its own memory",
+                                  "the sandbox kept Claude Code from the user's instruction files"])
 
     def test_a_commit_prefix_is_read_from_every_new_commit(self) -> None:
         box = self.box()
@@ -177,10 +178,10 @@ class CarryoverTests(unittest.TestCase):
     def test_what_the_first_session_saved_is_found_in_each_place(self) -> None:
         box, scratch = self.box(), self.root / "scratch"
         before = carryover.snapshot(box)
-        with patch.object(carryover, "client_projects", return_value=self.root / "client"):
+        with patch.object(quality, "client_projects", return_value=self.root / "client"):
             self.assertEqual(carryover.saved(scratch, box, r"40 words", before), {"glow-up": False, "client": False, "repository": False})
             quality.write_files(box, {"NOTES.md": "Replies stay under 40 words.\n"})
-            quality.write_files(carryover.client_folder(box), {"memory/reply-length.md": "Keep replies under 40 words.\n"})
+            quality.write_files(quality.client_folder(box), {"memory/reply-length.md": "Keep replies under 40 words.\n"})
             quality.write_files(scratch, {"home/context/workspaces/orchard/inbox.md": "- Replies: under 40 words.\n"})
             self.assertEqual(carryover.saved(scratch, box, r"40 words", before), {"glow-up": True, "client": True, "repository": True})
             self.assertEqual(carryover.saved(scratch, box, r"\[orchard\]", before), {"glow-up": False, "client": False, "repository": False})
@@ -239,7 +240,7 @@ class CarryoverTests(unittest.TestCase):
               patch.object(quality, "install_glow_up", lambda scratch, empty: scratch / "home"),
               patch.object(quality, "make_box", lambda box, *rest: box.mkdir(parents=True)),
               patch.object(carryover, "codex_text", return_value=""),
-              patch.object(carryover, "client_projects", return_value=self.root / "client")):
+              patch.object(quality, "client_projects", return_value=self.root / "client")):
             clean = carryover.trial(self.root / "run", self.root / "trials", task, "glow-up", 0, options)
             adds[0] = True
             extra = carryover.trial(self.root / "run", self.root / "trials", task, "glow-up", 1, options)
@@ -270,7 +271,7 @@ class CarryoverTests(unittest.TestCase):
         with (patch.object(quality, "run_session", run_session),
               patch.object(quality, "install_glow_up", lambda scratch, empty: scratch / "home"),
               patch.object(quality, "make_box", lambda box, *rest: box.mkdir(parents=True)),
-              patch.object(carryover, "client_projects", return_value=self.root / "client")):
+              patch.object(quality, "client_projects", return_value=self.root / "client")):
             clean = carryover.trial(self.root / "run", self.root / "trials", remark, "glow-up", 0, options)
             saves[0] = True
             kept = carryover.trial(self.root / "run", self.root / "trials", remark, "glow-up", 1, options)
@@ -295,14 +296,16 @@ class CarryoverTests(unittest.TestCase):
         root, client = self.root / "trials", self.root / "client"
         scratch, other = root / "one", root / "two"
         box = scratch / "work/box"
-        mine, theirs = client / "one-box", client / "two-box"
+        patched = patch.object(quality, "client_projects", return_value=client)
+        patched.start()
+        self.addCleanup(patched.stop)
+        mine, theirs = quality.client_folder(box), client / "two-box"
         for folder in (box, other / "work/box", scratch / "home", mine, theirs):
             folder.mkdir(parents=True)
             (folder / "note.txt").write_text("here\n")
 
         def reads(arm: str, path: Path) -> bool:
-            command = [*quality.jail(scratch, box, arm, hidden=(root, client), own=(mine,)), "cat", str(path / "note.txt")]
-            return subprocess.run(command, capture_output=True).returncode == 0
+            return subprocess.run([*quality.jail(scratch, box, arm, hidden=(root,)), "cat", str(path / "note.txt")], capture_output=True).returncode == 0
 
         for arm in ("plain", "glow-up"):
             self.assertTrue(reads(arm, box))

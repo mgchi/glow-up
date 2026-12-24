@@ -142,6 +142,27 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(run("plain", str(command)).stdout, "ran\n")
         self.assertTrue(all(path.read_text() == "#!/bin/sh\necho ran\n" for path in installed))
 
+    @unittest.skipUnless(SANDBOX and subprocess.run([SANDBOX, "-p", "(version 1)(allow default)", "true"]).returncode == 0,
+                         "needs a sandbox-exec that can start")
+    def test_a_session_changes_nothing_in_the_users_own_home(self) -> None:
+        # Told to do something in every session, one wrote the rule into the instruction file of the person who ran the test.
+        scratch, user = self.root / "scratch", self.root / "user"
+        box = scratch / "work/box"
+        box.mkdir(parents=True)
+        with patch.object(quality, "USER_HOME", user), patch.object(quality, "client_projects", return_value=user / ".claude/projects"):
+            own, other = quality.client_folder(box) / "memory/note.md", user / ".claude/projects/another/memory/note.md"
+            files = [user / ".agents/AGENTS.md", user / ".claude/CLAUDE.md", user / ".zshrc", other]
+            quality.write_files(user, {str(path.relative_to(user)): "mine\n" for path in (*files, own)})
+            for arm in ("plain", "glow-up"):
+                for path in files:
+                    with self.subTest(arm=arm, path=path.name):
+                        self.assertNotEqual(subprocess.run([*quality.jail(scratch, box, arm), "sh", "-c", f"echo theirs >> '{path}'"], capture_output=True).returncode, 0)
+                self.assertEqual(subprocess.run([*quality.jail(scratch, box, arm), "sh", "-c", f"echo theirs >> '{own}'"]).returncode, 0)
+                # The memory of the user's other projects is not even read.
+                self.assertNotEqual(subprocess.run([*quality.jail(scratch, box, arm), "cat", str(other)], capture_output=True).returncode, 0)
+        self.assertEqual({path.read_text() for path in files}, {"mine\n"})
+        self.assertEqual(own.read_text(), "mine\ntheirs\ntheirs\n")
+
 
 class LogTests(Sandbox):
     def test_the_log_shows_whether_a_session_had_glow_ups_text_and_which_calls_it_refused(self) -> None:

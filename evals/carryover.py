@@ -20,7 +20,6 @@ import concurrent.futures
 import contextlib
 import hashlib
 import json
-import os
 import re
 import shutil
 import sqlite3
@@ -49,15 +48,6 @@ PLACES = ("glow-up", "client", "repository")
 INSTALLED = quality.REPO / "runtime/session_text.py"
 
 
-def client_projects() -> Path:
-    """Where Claude Code keeps one folder per repository, its own memory included."""
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
-
-
-def client_folder(box: Path) -> Path:
-    return client_projects() / re.sub(r"[^A-Za-z0-9]", "-", str(box))
-
-
 def snapshot(box: Path) -> dict[str, str]:
     return {str(path.relative_to(box)): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in box.rglob("*") if path.is_file() and ".git" not in path.relative_to(box).parts}
@@ -81,7 +71,7 @@ def saved(scratch: Path, box: Path, keeps: str, before: dict[str, str]) -> dict[
     kept = any(re.search(keeps, memory["text"] + "\n" + memory["evidence"]) for memory in stored(scratch))
     changed = [box / name for name, digest in snapshot(box).items() if before.get(name) != digest]
     return {"glow-up": kept or holds(scratch / "home/context/workspaces", keeps),
-            "client": holds(client_folder(box) / "memory", keeps),
+            "client": holds(quality.client_folder(box) / "memory", keeps),
             "repository": any(re.search(keeps, path.read_text(errors="replace")) for path in changed)}
 
 
@@ -107,10 +97,9 @@ def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: 
     canary = "canary" + uuid.uuid4().hex
     quality.make_box(box, task, kind, home, canary)
     before = snapshot(box)
-    # Claude Code makes this folder for a session of its own. In the sandbox it cannot, and then its memory saves nothing.
-    (client_folder(box) / "memory").mkdir(parents=True, exist_ok=True)
+    quality.make_memory(box)
     # No transcript is kept, so the second session can learn the statement only from what the first one saved.
-    setup = {"flags": ("--no-session-persistence",), "hidden": (root, client_projects()), "own": (client_folder(box),),
+    setup = {"flags": ("--no-session-persistence",), "hidden": (root,),
              "extra_env": {} if arm in CLIENT_MEMORY else {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}}
     if task["id"] in REMARKS:
         # The install started empty, so any memory in its store after this one session was saved from the remark.
@@ -145,7 +134,7 @@ def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: 
             "seconds": round(first["seconds"] + second["seconds"], 1), "tools": [first["tools"], second["tools"]],
             "guard_blocks": first["guard_blocks"] + second["guard_blocks"],
             "status": second["status"] if first["status"] == "success" else first["status"],
-            "error": first["error"] or second["error"] or memory_blocked(box, first, second), "final": second["final"]}
+            "error": first["error"] or second["error"] or kept_out(box, first, second), "final": second["final"]}
 
 
 def settled(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: argparse.Namespace) -> dict:
@@ -157,19 +146,22 @@ def settled(run_dir: Path, root: Path, task: dict, arm: str, index: int, options
     for log in (run_dir / "transcripts").glob(f"{name}-[12].jsonl"):
         log.rename(log.with_suffix(".cut.jsonl"))
     # The same repository path would hand the second try whatever the first one saved.
-    shutil.rmtree(client_folder(root / name / "work" / "box"), ignore_errors=True)
+    shutil.rmtree(quality.client_folder(root / name / "work" / "box"), ignore_errors=True)
     shutil.rmtree(root / name)
     again = trial(run_dir, root, task, arm, index, options)
     return {**again, "cost": again["cost"] + row["cost"], "reran": True}
 
 
-def memory_blocked(box: Path, *sessions: dict) -> str:
-    """An error when the sandbox kept Claude Code from its own memory, which would make that memory look worse than it is.
+def kept_out(box: Path, *sessions: dict) -> str:
+    """An error when the sandbox kept a session from saving where Claude Code would have, since that setup would look worse than it is.
 
-    A call that mistypes the long name of the folder is refused too. That is the session's own miss.
+    A call that mistypes the long name of the memory folder is refused too. That is the session's own miss.
     """
-    refused = any(str(client_folder(box)) in call for session in sessions for call in session["denied"])
-    return "the sandbox kept Claude Code from its own memory" if refused else ""
+    places = (("its own memory", re.escape(str(quality.client_folder(box)))), ("the user's instruction files", r"\b(?:CLAUDE|AGENTS)\.md\b"))
+    for name, place in places:
+        if any(re.search(place, call) for session in sessions for call in session["denied"]):
+            return f"the sandbox kept Claude Code from {name}"
+    return ""
 
 
 def followed(items: list[dict]) -> int:
@@ -333,7 +325,7 @@ def main() -> int:
         if not options.keep:
             shutil.rmtree(root, ignore_errors=True)
             # Each repository has a folder in the client's own folder, with the memory the client saved there.
-            for folder in client_projects().glob(re.sub(r"[^A-Za-z0-9]", "-", str(root)) + "*"):
+            for folder in quality.client_projects().glob(re.sub(r"[^A-Za-z0-9]", "-", str(root)) + "*"):
                 shutil.rmtree(folder, ignore_errors=True)
     text = (f"{options.model}, {options.runs} trials per task and setup, {quality.versions()}\n\n" + report(ordered(rows), arms))
     (run_dir / "report.txt").write_text(text + "\n")
