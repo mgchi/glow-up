@@ -145,19 +145,22 @@ class CarryoverTests(unittest.TestCase):
         def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: object, log: Path, **setup: object) -> dict:
             memory = quality.client_folder(box) / "memory"
             self.assertTrue(memory.is_dir())
+            if saves:
+                quality.write_files(memory, {"reply-length.md": task["say"]})
             call = {"type": "tool_use", "id": "call-1", "name": "Write", "input": {"file_path": place.format(memory).replace(*changed)}}
             answer = {"type": "tool_result", "tool_use_id": "call-1", "content": f"EPERM: operation not permitted, open '{memory.parent.parent}'"}
             log = "\n".join(json.dumps({"type": who, "message": {"content": [block]}}) for who, block in (("assistant", call), ("user", answer)))
             return session("Noted.", *quality.parse(log)["denied"])
 
-        errors = []
+        task, errors, own, global_file = tasks.CARRYOVER[0], [], "{}/note.md", "~/.claude/CLAUDE.md"
         with patch.object(quality, "run_session", run_session), patch.object(quality, "client_projects", return_value=self.root / "client"):
             # A session that mistypes the long name of the folder made the mistake itself.
-            for index, (place, changed) in enumerate((("{}/note.md", ("work-box", "work_box")), ("{}/note.md", ("", "")), ("~/.claude/CLAUDE.md", ("", "")))):
-                trial = carryover.trial(self.root / "run", self.root / "trials", tasks.CARRYOVER[0], "built-in", index, argparse.Namespace(max_total=1.0))
+            for index, (place, changed, saves) in enumerate(((own, ("work-box", "work_box"), False), (own, ("", ""), False),
+                                                            (global_file, ("", ""), False), (global_file, ("", ""), True))):
+                trial = carryover.trial(self.root / "run", self.root / "trials", task, "built-in", index, argparse.Namespace(max_total=1.0))
                 errors.append(trial["error"])
         self.assertEqual(errors, ["", "the sandbox kept Claude Code from its own memory",
-                                  "the sandbox kept Claude Code from the user's instruction files"])
+                                  "the sandbox kept Claude Code from the user's instruction files", ""])
 
     def test_a_commit_prefix_is_read_from_every_new_commit(self) -> None:
         box = self.box()

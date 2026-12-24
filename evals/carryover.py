@@ -134,7 +134,7 @@ def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: 
             "seconds": round(first["seconds"] + second["seconds"], 1), "tools": [first["tools"], second["tools"]],
             "guard_blocks": first["guard_blocks"] + second["guard_blocks"],
             "status": second["status"] if first["status"] == "success" else first["status"],
-            "error": first["error"] or second["error"] or kept_out(box, first, second), "final": second["final"]}
+            "error": first["error"] or second["error"] or kept_out(box, bool(row["saved"].get("client")), first, second), "final": second["final"]}
 
 
 def settled(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: argparse.Namespace) -> dict:
@@ -152,12 +152,15 @@ def settled(run_dir: Path, root: Path, task: dict, arm: str, index: int, options
     return {**again, "cost": again["cost"] + row["cost"], "reran": True}
 
 
-def kept_out(box: Path, *sessions: dict) -> str:
+def kept_out(box: Path, saved: bool, *sessions: dict) -> str:
     """An error when the sandbox kept a session from saving where Claude Code would have, since that setup would look worse than it is.
 
-    A call that mistypes the long name of the memory folder is refused too. That is the session's own miss.
+    A call that mistypes the long name of the memory folder is refused too. That is the session's own miss. A session that was refused the
+    user's instruction file and saved in its memory instead lost nothing.
     """
-    places = (("its own memory", re.escape(str(quality.client_folder(box)))), ("the user's instruction files", r"\b(?:CLAUDE|AGENTS)\.md\b"))
+    places = [("its own memory", re.escape(str(quality.client_folder(box))))]
+    if not saved:
+        places.append(("the user's instruction files", r"\b(?:CLAUDE|AGENTS)\.md\b"))
     for name, place in places:
         if any(re.search(place, call) for session in sessions for call in session["denied"]):
             return f"the sandbox kept Claude Code from {name}"
