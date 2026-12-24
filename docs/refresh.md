@@ -1,45 +1,40 @@
-# Optional source refresh
+# Add-on: source refresh
 
-Source refresh builds a private digest of recent activity for one project,
-from Slack, Linear, Notion, Granola and GitHub. It is off by default. It runs
-on Claude Code, uses the model named in `refresh.model` and has a spend cap
-for each run.
+This add-on writes a private digest of recent activity for one project, from
+Slack, Linear, Notion, Granola and GitHub. Sessions in that project start with
+it. It is off until you turn it on, and nothing of it loads before that.
 
-The refresh is built to read only. It can use any tool in its allow list, so
-list read tools only. Installing Glow Up never sends a message or changes
-anything in a connected service.
+It runs on Claude Code with a spend cap for each run. It is built to only read:
+it can use any tool in its allow list, so list read tools only.
 
-## Turning it on
+## Turn it on
 
-1. Edit the templates in the refresh folder, `~/.context-refresh/` by default,
-   so they say what to gather.
-2. Pick the project that gets the digest and the sources to read:
+1. Name the project that gets the digest, and what to follow on GitHub:
 
    ```sh
-   glow-up config set refresh.project my-project
-   glow-up config set refresh.sources.slack.enabled false
+   glow-up config set refresh.project my-app
    glow-up config set refresh.github_repo owner/repository
    glow-up config set refresh.github_user your-login
+   glow-up config set refresh.sources.slack.enabled false
+   glow-up config set refresh.enabled true
    ```
 
-3. Give each selected source read access. Slack, Linear, Notion and Granola
-   use MCP servers already registered in Claude Code. GitHub uses the signed-in
-   `gh` CLI. List the read tools you allow in `refresh.permissions` in the
-   settings file, as `allow` and `deny` lists, or in the refresh folder's own
-   `settings.json`.
-4. Turn it on and run it:
+   The last command puts the add-on's files in `~/.context-refresh/`.
+
+2. Say in `~/.context-refresh/prompt.md` and the files of its `agents` folder
+   what to gather. They are yours: an update leaves them alone.
+3. Allow the read tools of each source, as `allow` and `deny` lists in
+   `refresh.permissions` in the settings file, or in a `settings.json` in the
+   refresh folder. Slack, Linear, Notion and Granola use MCP servers that Claude
+   Code already has. GitHub uses the signed-in `gh`.
+4. Run it, and put the same script on a schedule of your own:
 
    ```sh
-   glow-up config set refresh.enabled true
    ~/.context-refresh/refresh.sh
    ```
 
-5. Schedule `~/.context-refresh/refresh.sh` yourself. The daily cleanup job is
-   separate and does not run the refresh.
-
-A source you turn off needs no credentials. A missing connector or permission
-shows up as unavailable. [Settings](settings.md) lists every `refresh` key
-with its default.
+A source you turn off needs no sign-in. One with no connector or permission
+shows up as unavailable.
 
 ## What a run does
 
@@ -77,14 +72,34 @@ with its default.
 - The runner dates the notes it verified and protects the pinned section of
   `sources.md` from model edits.
 
-## Checking it
+## Check it
 
-```sh
-glow-up status --cwd /path/to/project
-```
+`glow-up status` in the project shows the last run, the last full success and
+each source's result. A session is told when a source fails, what to do about
+it, and when the last full success is older than `refresh.stale_after_hours`.
+The default fits a daily schedule. For another one, set it to your interval plus
+some slack.
 
-For the refresh project this shows the latest attempt, the last full success,
-its age in hours and each source's result. The session briefing names failed
-sources and the next step. `status` warns once the last full success is older
-than `refresh.stale_after_hours`, which fits a daily schedule with two hours of
-slack. For another schedule, set it to your interval plus some slack.
+## Settings
+
+`glow-up config show refresh` prints them.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `refresh.enabled` | false | Turn the refresh on |
+| `refresh.project` | none | The registered project that gets the digest |
+| `refresh.github_repo` | none | The `owner/repository` to read from GitHub |
+| `refresh.github_user` | none | The GitHub user whose work to follow |
+| `refresh.github_inventory_limit` | 2000 | The most open pull requests to list |
+| `refresh.model` | sonnet | The model for the refresh and its gatherers |
+| `refresh.stale_after_hours` | 26 | Hours after the last full success before a session is told |
+| `refresh.bootstrap_days` | 14 | How many days back the first run starts |
+| `refresh.max_window_days` | 7 | The most days one run reads from a source. Under a day more is read with them |
+| `refresh.bootstrap_budget_usd` | 40 | The most US dollars for each run until one publishes |
+| `refresh.incremental_budget_usd` | 10 | The most US dollars for each later run |
+| `refresh.bootstrap_timeout` | 5400 | Seconds for the model in each run until one publishes, and as many again to mend files |
+| `refresh.incremental_timeout` | 2400 | Seconds for the model in each later run, and as many again to mend files |
+| `refresh.meeting_days` | 90 | Days to keep a meeting note, from the date its name starts with |
+| `refresh.meeting_count` | 160 | The most meeting notes kept |
+| `refresh.sources.<name>.enabled` | true | Read this source: `slack`, `linear`, `notion`, `granola` or `github` |
+| `refresh.sources.<name>.mcp_server` | slack, linear-server, notion, granola | The MCP server for the source in Claude Code |

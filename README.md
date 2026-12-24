@@ -3,242 +3,97 @@
 [![Checks](https://github.com/mgchi/glow-up/actions/workflows/ci.yml/badge.svg)](https://github.com/mgchi/glow-up/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Local memory and a second opinion for Claude Code and Codex.
-
-Glow Up keeps your preferences and project knowledge in a folder on your
-computer. Each session loads the part that fits the task. When you state a
-preference or settle a decision, the agent saves it for next time. Claude and
-Codex can also review a draft answer as independent advisers.
+Tell your coding agent something once. Every later session knows it, in Claude
+Code and in Codex.
 
 ![One session is told to start every commit message with a prefix. A new session commits with that prefix.](docs/demo.svg)
 
-The replies come from one trial of the [carry-over test](evals/README.md),
-cut where marked.
+A new session knows nothing of the last one. Glow Up saves what you state, in
+your own words, and each session starts with it. It also refuses a call that
+would send a credential or your private notes off your computer. Everything
+stays in files you own, with no account and no server.
 
-## What you get
-
-- **Context that carries over.** Personal preferences apply in every project.
-  Each project keeps its own notes, and its Git worktrees share them.
-- **A second opinion.** Claude and Codex can assess a task and review a draft
-  answer. Your main agent still makes every edit and the final call.
-- **Memory that stays small.** The agent saves what you state for later,
-  accepted decisions and verified lessons, each with its evidence. `glow-up
-  memory list` shows every entry, and retention and storage are capped.
-- **A disclosure guard.** Hooks check tool calls for text from your private
-  context, and one command checks staged commits.
-- **A careful installer.** It keeps your existing settings and backs up the
-  settings, hook and instruction files it changes. A second run leaves them
-  unchanged.
-- **Codex trust saved for you.** Registering a project saves it as trusted in
-  Codex, so a session there skips the "Trust this folder?" screen. If the
-  setting cannot be saved safely, the command prints the line to add.
-- **Long Conductor turns continue.** In a Conductor chat, before the turn cap
-  ends a Claude Code turn, the agent hands the work to a fresh turn, up to ten
-  times per request.
-
-## Does it help?
-
-The [quality test](evals/README.md) ran 17 made-up tasks three times each on
-`claude-haiku-5-5`. Plain Claude Code passed 33 of 51 sessions, a hand-written
-rules file 39 and Glow Up 51. A rules file with every project note pasted in
-also passed 51, so with a small set of notes Glow Up matches a file you keep
-by hand. Its part is keeping that information current and loading it in both
-clients. The page has the method, the limits and the command to rerun it.
-
-The [carry-over test](evals/README.md#carry-over-test) tells one session a
-preference, a decision or a fact, then gives a fresh session a task where it
-matters: 30 statements, three trials each, on the same model. Claude Code with
-its own memory followed 61 of 90. With Glow Up installed on top it followed
-89, better on 10 statements and worse on none. Glow Up with that memory off
-followed 86. On the six statements worded after its save rules were final the
-counts were 12 and 18 of 18, a gap of two statements. Two limits: this is one
-run on one model, and on its own Glow Up still leaves one kind of line
-unsaved.
-
-## Quick start
+## Install
 
 You need Git, [uv](https://docs.astral.sh/uv/getting-started/installation/)
-and one signed-in client: Claude Code or Codex. On macOS, `brew install uv`
-installs uv.
+and Claude Code or Codex, on macOS or Linux.
 
 ```sh
 git clone https://github.com/mgchi/glow-up.git
-./glow-up/install --brief
-~/.local/bin/glow-up project add my-project /path/to/project --brief
+./glow-up/install
 ```
 
-Replace `my-project` with a short name and `/path/to/project` with your
-repository. Register only repositories you trust: Codex loads a trusted
-repository's own settings, and those can run code.
+Restart your agent sessions. Codex asks you once to approve the hooks: open
+`/hooks` there.
 
-Open a new session in that project and give it a normal task. In Codex,
-approve the installed hooks in `/hooks` if asked. The first prompt prints
-"Project context loaded for my-project. You're ready."
+## Use it
 
-If your client hides hook messages, check from the project folder:
+Say what should last, such as "I prefer small pull requests" or "We decided to
+keep one worker queue." The agent saves your line for this project, or for
+every project if you say so. The next session starts with it.
 
-```sh
-~/.local/bin/glow-up status --brief
-```
+For more than a line, write Markdown in
+`~/context/workspaces/<project>/context.md`. Sessions in that project start
+with it. `~/context/local/personal.md` does the same for every project.
 
-The rest of this page assumes `~/.local/bin` is on your PATH.
+For a second opinion, add the line `team: both` to a prompt. The agent asks
+Claude and Codex before it settles its answer.
 
-## How it works
+## What it does
 
-```text
-Your prompt + local context
-            |
-        Lead agent <---- optional advice ---- Claude and Codex advisers
-            |
-   Edits and validation
-            |
- Checkpoint with evidence
-            |
-   Local context store
-```
-
-1. When you send a prompt, a hook loads a small packet of relevant context and
-   opens a run.
-2. The lead agent does the work. With advisers on, it sends them a sanitized
-   task, its draft answer and evidence, then waits a bounded time.
-3. To keep a preference, decision or lesson, the lead saves a checkpoint with
-   the evidence behind it.
-4. When the turn ends, a hook screens the final answer. It closes a run that
-   has nothing more to save, and otherwise asks the lead once to checkpoint
-   and finish.
-
-Try it by stating a preference in a session, for example "I prefer to reuse
-this project's existing components." Then run `glow-up status` in the project:
-the saved-memory count goes up, and the next session starts with the
-preference in its context.
-
-[Sessions and checkpoints](docs/sessions.md) covers the details.
-
-## Advisers
-
-New projects start with advisers off. Turn them on for a project:
-
-```sh
-glow-up project add my-project /path/to/project --advisers on
-```
-
-For one task, add a line reading `team: both` to your prompt, or `team: off`
-to skip advice.
-
-Adviser defaults are `claude-fable-5-2` and `gpt-6.3-astra` at maximum effort.
-`claude-fable-5-2` needs Claude Code 2.1.290 or newer, and `gpt-6.3-astra` needs
-Codex CLI 0.171.0 or newer. Each adviser runs through its own client, so advice
-from both models needs both clients. Adviser calls can cost money. If an
-adviser fails or runs past the wait, the lead finishes without it.
-
-[Advisers](docs/advisers.md) covers models, waits and sharing repository files.
+- **Carries over what you state.** A line is checked against what you typed, so
+  an agent cannot save a rule you never gave. The worktrees of a repository
+  share its lines. [What carries over](docs/memory.md)
+- **Guards what leaves.** Before a call uploads, posts, commits or pushes, a
+  hook looks for credentials, private files and passages of your notes. It
+  lowers the risk of a leak and cannot rule one out. [Privacy](docs/privacy.md)
+- **Asks another model.** `glow-up ask` puts a question to Claude, Codex or
+  both, in a session without tools. [Second opinion](docs/second-opinion.md)
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `glow-up project add <name> <path>` | Register a project |
-| `glow-up project list` | List registered projects |
-| `glow-up status --brief` | Say whether this project's hooks have run |
-| `glow-up status` | Report sources, saved memory and warnings |
-| `glow-up memory list` | Show every saved entry |
-| `glow-up forget --scope <scope> --key <key>` | Remove one saved entry |
-| `glow-up adviser list` | Show adviser models, effort and client versions |
-| `glow-up adviser test` | Make one small real call per adviser |
-| `glow-up config show` | Show settings with their defaults and bounds |
-| `glow-up privacy --cwd <repo>` | Check staged files for private context |
-| `glow-up update` | Pull your clone and install it |
-| `glow-up uninstall` | List what removing Glow Up would change. `--apply` removes it |
-| `glow-up --version` | Print the release and the installed commit |
+| `glow-up status` | Show what is saved, what a session starts with, and anything to fix |
+| `glow-up remember "<line>"` | Save a line you typed. Your agent runs this for you |
+| `glow-up forget <key>` | Drop a saved line |
+| `glow-up project list` | List projects. `add` and `remove` change the list |
+| `glow-up ask both "<question>"` | Get a second opinion |
+| `glow-up config show` | Show the settings. `set` and `reset` change one |
+| `glow-up update` | Get the newest release |
+| `glow-up uninstall` | Show what removal would change. `--apply` removes Glow Up |
 
-## Where things live
+If your shell cannot find `glow-up`, run `~/.local/bin/glow-up`.
 
-| Location | Purpose |
-| --- | --- |
-| `~/context/local/personal.md` | Personal context shared across projects |
-| `~/context/workspaces/<name>/` | A registered project's context |
-| `~/context/local/` | Saved memory (a local database) and temporary run files |
-| `~/.config/agent-context/settings.json` | Settings and registrations |
-| `~/.config/agent-context/settings.json.index/` | The disclosure guard's kept index |
-| `~/.config/agent-context/backups/` | Backups of files the installer changed |
-| `~/.local/share/agent-context/` | Installed runtime and Python environment |
-| `~/.local/bin/glow-up` | The command. `agent-context` is the same command |
+## Does it help?
 
-The folders keep the earlier name so an update never moves your files or asks
-Codex to approve the hooks again.
+RESULTS
 
-## Privacy
-
-- Context you load goes to the hosted model you use. Storing it on your
-  computer does not make the model local.
-- Advisers get a sanitized task, draft answer and evidence. They run without
-  tools.
-- The guard lowers the chance of an accidental leak. It cannot guarantee
-  confidentiality, so review what leaves your computer.
-
-[Privacy](docs/privacy.md) lists what the guard checks.
-[SECURITY.md](SECURITY.md) explains how to report a vulnerability.
-
-## Updating
+## Update
 
 ```sh
 glow-up update
 ```
 
-This pulls your clone, lists the new commits and installs them. Restart your
-agent sessions afterward. [Install and update](docs/install.md) covers installer
-options, backups and moving to another computer.
+This pulls your clone, installs it and prints what changed. Your settings,
+notes and saved lines carry over from every earlier release. Restart your agent
+sessions afterward.
 
-## Uninstalling
+## Small on purpose
 
-```sh
-glow-up uninstall
-glow-up uninstall --apply
-```
+Glow Up has a [written scope](docs/scope.md) with budgets that CI checks: the
+size of the code, the time a tool call waits and the tokens a session pays.
 
-The first command lists what would change. `--apply` removes the hooks,
-instruction sections, skills, commands and runtime, and backs up each file it
-edits. Your settings, notes and saved memory stay.
-[Install and update](docs/install.md) lists everything it keeps.
+## More
 
-## More documentation
-
-- [Sessions and checkpoints](docs/sessions.md)
-- [Advisers](docs/advisers.md)
-- [Settings](docs/settings.md)
-- [Privacy](docs/privacy.md)
-- [Install and update](docs/install.md)
-- [Optional source refresh](docs/refresh.md)
-- [Changelog](CHANGELOG.md)
-
-## Common questions
-
-- [How do I make Claude Code remember my preferences across sessions?](docs/remember-preferences.md)
-- [How do I get a second opinion from Codex inside Claude Code?](docs/second-opinion.md)
+- [Install, update, uninstall](docs/install.md) and [settings](docs/settings.md)
+- Add-ons: [source refresh](docs/refresh.md) and
+  [long Conductor turns](docs/conductor-turn-limit.md)
+- [How do I make Claude Code remember my preferences?](docs/remember-preferences.md)
 - [Why does Codex keep asking me to trust this folder?](docs/codex-trust-prompt.md)
-- [What does "Reached maximum number of turns" mean in Conductor?](docs/conductor-turn-limit.md)
 - [How does Glow Up compare with other memory options?](docs/compare.md)
+- [Changelog](CHANGELOG.md), [contributing](CONTRIBUTING.md) and
+  [security](SECURITY.md)
 
-## Status
-
-This is an early release. macOS is the tested platform. CI runs the checks on
-macOS and Linux, and Windows is unsupported.
-
-## Roadmap
-
-- Save a rule worded as an instruction for a task, the one kind of line the
-  carry-over test shows Glow Up still leaves unsaved.
-- Measure what the tests leave out: Codex sessions and a larger set of notes.
-- Linux: schedule the daily cleanup and run the quality test there.
-- A clearer view of saved context and adviser results.
-- More clients.
-
-## Contributing
-
-Start with [CONTRIBUTING.md](CONTRIBUTING.md). Ask questions in
-[Discussions](https://github.com/mgchi/glow-up/discussions) and report bugs in
-[Issues](https://github.com/mgchi/glow-up/issues/new/choose).
-
-## License
-
-[MIT](LICENSE).
+[MIT](LICENSE) licensed. Ask questions in
+[Discussions](https://github.com/mgchi/glow-up/discussions).

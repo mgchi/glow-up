@@ -2,6 +2,30 @@
 
 Each release lists what changed for someone who uses Glow Up. `glow-up --version` prints the release you have installed.
 
+## 0.4.0 (2026-12-24)
+
+Glow Up is less than half its size, answers a tool call about seven times as fast and asks for fewer steps. Your settings, notes and saved lines carry over. Restart your agent sessions now: one that began before the update still names commands that are gone.
+
+### Changed
+
+- When you state something that should last, your agent saves it in the same turn with one command, `glow-up remember "<your line>"`. It no longer writes files, keeps runs or gets a reminder as it stops.
+- Every session starts with every line you saved. Earlier releases gave it 12 and did not say so.
+- The guard lets each call pass that stays on your computer, and reads only what a call would send, commit or push. When it stops one, it says what it found and where.
+- A repository becomes a project when its first line is saved. `glow-up project remove` takes one out.
+- `glow-up ask claude`, `codex` or `both` gets a second opinion. The line `team: both` in a prompt still does.
+- The source refresh and the hand-off of long Conductor turns are add-ons now, and work as before.
+
+### Fixed
+
+- A saved line stays until you take it back. A new one could push out your oldest decision, and a decision ended after 180 days.
+- A project folder that was moved or replaced by a link stopped every call. It is left out now, and `glow-up status` says so.
+- `./install` repairs a Python environment that no longer starts, and `glow-up update` shows what Git said when it cannot pull.
+
+### Removed
+
+- The section in `CLAUDE.md` and `AGENTS.md`, two skills, the daily cleanup job and the installed Python packages. The update takes them out, after a backup of each file of yours.
+- The commands `begin`, `checkpoint`, `finish`, `review`, `collect`, `adviser`, `adapter`, `cleanup`, `cooldown` and `migrate`, topic words for lessons, and the settings that only they used.
+
 ## 0.3.7 (2026-12-23)
 
 ### Fixed
