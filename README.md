@@ -6,7 +6,7 @@
 Tell your coding agent something once. Every later session knows it, in Claude
 Code and in Codex.
 
-![One session is told to start every commit message with a prefix. A new session commits with that prefix.](docs/demo.svg)
+![One session is told to start commit messages with a prefix. A new session does it.](docs/demo.svg)
 
 A new session knows nothing of the last one. Glow Up saves what you state, in
 your own words, and each session starts with it. It also refuses a call that
@@ -36,19 +36,19 @@ For more than a line, write Markdown in
 `~/context/workspaces/<project>/context.md`. Sessions in that project start
 with it. `~/context/local/personal.md` does the same for every project.
 
-For a second opinion, add the line `team: both` to a prompt. The agent asks
-Claude and Codex before it settles its answer.
-
 ## What it does
 
-- **Carries over what you state.** A line is checked against what you typed, so
-  an agent cannot save a rule you never gave. The worktrees of a repository
-  share its lines. [What carries over](docs/memory.md)
+- **Carries over what you state.** Glow Up saves a line only when you typed it,
+  and keeps your words. The worktrees of a repository share its lines.
+  [What carries over](docs/memory.md)
 - **Guards what leaves.** Before a call uploads, posts, commits or pushes, a
   hook looks for credentials, private files and passages of your notes. It
   lowers the risk of a leak and cannot rule one out. [Privacy](docs/privacy.md)
-- **Asks another model.** `glow-up ask` puts a question to Claude, Codex or
-  both, in a session without tools. [Second opinion](docs/second-opinion.md)
+- **Asks another model.** Add the line `team: both` to a prompt, and the agent
+  asks Claude and Codex before it settles its answer.
+  [Second opinion](docs/second-opinion.md)
+- **Stays small.** CI checks [budgets](docs/scope.md) for the size of the code,
+  the wait for a tool call and the tokens of a session.
 
 ## Commands
 
@@ -67,7 +67,15 @@ If your shell cannot find `glow-up`, run `~/.local/bin/glow-up`.
 
 ## Does it help?
 
-RESULTS
+We told one Claude Code session something and gave the next one a task where it
+mattered. Statements followed:
+
+| Model | Claude Code's own memory | With Glow Up added |
+| --- | --- | --- |
+| Opus 5.6 | 25 of 30 | 30 of 30 |
+| Haiku 5.5 | 54 of 90 | 84 of 90 |
+
+Sessions took no longer and cost no more. [How we tested](evals/README.md)
 
 ## Update
 
@@ -79,19 +87,14 @@ This pulls your clone, installs it and prints what changed. Your settings,
 notes and saved lines carry over from every earlier release. Restart your agent
 sessions afterward.
 
-## Small on purpose
-
-Glow Up has a [written scope](docs/scope.md) with budgets that CI checks: the
-size of the code, the time a tool call waits and the tokens a session pays.
-
 ## More
 
 - [Install, update, uninstall](docs/install.md) and [settings](docs/settings.md)
 - Add-ons: [source refresh](docs/refresh.md) and
   [long Conductor turns](docs/conductor-turn-limit.md)
-- [How do I make Claude Code remember my preferences?](docs/remember-preferences.md)
-- [Why does Codex keep asking me to trust this folder?](docs/codex-trust-prompt.md)
-- [How does Glow Up compare with other memory options?](docs/compare.md)
+- Guides: [preferences in Claude Code](docs/remember-preferences.md),
+  [Codex trust prompts](docs/codex-trust-prompt.md) and
+  [other memory options](docs/compare.md)
 - [Changelog](CHANGELOG.md), [contributing](CONTRIBUTING.md) and
   [security](SECURITY.md)
 

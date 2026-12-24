@@ -18,7 +18,7 @@ Glow Up is less than half its size, answers a tool call about seven times as fas
 ### Fixed
 
 - A saved line stays until you take it back. A new one could push out your oldest decision, and a decision ended after 180 days.
-- A project folder that was moved or replaced by a link stopped every call. It is left out now, and `glow-up status` says so.
+- A project folder that was replaced by a link stopped every call. It counts as the same project now.
 - `./install` repairs a Python environment that no longer starts, and `glow-up update` shows what Git said when it cannot pull.
 
 ### Removed

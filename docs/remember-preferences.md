@@ -29,7 +29,10 @@ If you work in one repository with Claude Code alone, they may be all you need.
 - **Every line loads.** A session starts with all of them, up to 16,000
   characters, instead of an index to look things up in.
 
-RESULTS
+In [our test](../evals/README.md), a new session on Opus 5.6 followed 25 of 30
+statements with Claude Code's own memory, and all 30 with Glow Up added. On Haiku
+5.5 it was 54 of 90, and 84 with Glow Up. Claude Code's memory most often left out
+rules about the form of a reply.
 
 ## Set it up
 

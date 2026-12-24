@@ -30,15 +30,15 @@ Checked on 2026-12-16. Sources are at the end.
   memory keeps the model's own notes. Glow Up refuses a line that you did not
   type.
 - **What runs.** The built-in options need nothing extra. Glow Up installs
-  hooks and a command, and nothing of it stays running. claude-mem runs a local worker with a web page,
-  and calls a model to compress what it records. Basic Memory runs an MCP
-  server. Mem0 needs a language model and an embedding model.
+  hooks and a command, and nothing of it stays running. claude-mem runs a local
+  worker with a web page, and calls a model to compress what it records. Basic
+  Memory runs an MCP server. Mem0 needs a language model and an embedding model.
 - **What else comes with it.** Glow Up also checks what a call would send for
   credentials and your notes, and asks another model on request. claude-mem has a
   web view of past work and optional team sharing. Basic Memory works with
   Obsidian on the same files.
 - **Maturity.** claude-mem, Mem0 and Basic Memory have many more users and
-  ship updates often. Glow Up is an early release, tested on macOS.
+  ship updates often. Glow Up is an early release.
 
 ## Which one fits
 
