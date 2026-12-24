@@ -2,6 +2,12 @@
 
 Each release lists what changed for someone who uses Glow Up. `glow-up --version` prints the release you have installed.
 
+## 0.3.7 (2026-12-23)
+
+### Fixed
+
+- An update moved the Glow Up hooks behind any hook that another tool had added after them. Codex approves a hook in its place in the list, so it skipped each one that moved, the disclosure guard among them, until you approved it again. An update now leaves every hook in its place. If an earlier update moved yours, approve them once more in `/hooks`.
+
 ## 0.3.6 (2026-12-23)
 
 ### Changed
