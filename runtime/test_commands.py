@@ -46,9 +46,20 @@ class RememberTests(Sandbox):
     def test_the_agent_can_word_the_rule(self) -> None:
         self.types('no, the second one, always')
         said = self.glow_up('remember', 'the second one, always', '--as', 'Deploy with make ship, not with the script.', '--key', 'deploy')
-        self.assertEqual(said, 'Saved for my-app: Deploy with make ship, not with the script. [deploy]\n')
+        self.assertEqual(said, 'Saved for my-app: Deploy with make ship, not with the script. (typed: "the second one, always") [deploy]\n')
         [line] = self.store.lines()
-        self.assertEqual((line.text, line.said), ('Deploy with make ship, not with the script.', 'the second one, always'))
+        self.assertEqual((line.text, line.said), ('Deploy with make ship, not with the script. (typed: "the second one, always")', 'the second one, always'))
+
+    def test_a_wording_never_hides_what_the_user_typed(self) -> None:
+        # In a run of the carry-over test the wording left out what production runs on, and the next session could not tell.
+        typed = 'We are on Python 3.9 in production, so keep everything compatible.'
+        self.types(f'{typed} {"Explain it well. " * 70}')
+        self.assertIn('[keep-all-code-compatible-with-3]', self.glow_up('remember', typed, '--as', 'Keep all code compatible with 3.9.'))
+        self.assertIn(f'- Keep all code compatible with 3.9. (typed: "{typed}") [keep-all-code-compatible-with-3]', self.starts_with())
+        # A wording that says all of it stands alone, and so does the short form of a line that is too long to keep.
+        for line, wording in ((typed, f'{typed} That holds for tests too.'), (('Explain it well. ' * 70).strip(), 'Explain things well.')):
+            with self.subTest(wording=wording):
+                self.assertIn(f'Saved for my-app: {wording} [one]', self.glow_up('remember', line, '--as', wording, '--key', 'one'))
 
     def test_a_key_replaces_a_line_where_it_is_saved(self) -> None:
         self.types('Keep answers brief. Keep answers under 40 words. Keep answers long here.')

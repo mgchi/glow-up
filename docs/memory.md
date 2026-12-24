@@ -16,7 +16,7 @@ glow-up remember "Always run the tests with make check."
 - **Your words.** The command looks for the line in what you typed in the last
   seven days and refuses one that is not there. Pasted and quoted text does not
   count. When your line needs the conversation to make sense, the agent adds
-  the rule in one sentence with `--as`, and your line is kept beside it.
+  the rule in one sentence with `--as`, and a session gets both.
 - **Where it counts.** A line belongs to the project you said it in, with every
   worktree of its repository. Say "in every project" and the agent adds
   `--everywhere`.

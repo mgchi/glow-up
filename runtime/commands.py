@@ -113,6 +113,10 @@ def remember(settings_path: Path, folder: Path, options: argparse.Namespace) -> 
     if options.key and not KEY.fullmatch(options.key):
         raise Problem('A key is lowercase letters, digits, dots, hyphens and underscores, such as test-command.')
     source = typed(store, line)
+    # A wording can leave out part of what the user said, so a session gets their line too.
+    both = f'{text} (typed: "{line}")'
+    if level(line) not in level(text) and len(both) <= LONGEST:
+        text = both
     project, added = settings.project_at(folder), False
     if not project and not options.everywhere:
         if not git_store(folder.resolve()):
