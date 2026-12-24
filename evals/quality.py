@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -24,6 +26,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -44,6 +47,7 @@ SPEND_LOCK = threading.Lock()
 SPENT = [0.0]
 USER_HOME = Path.home().resolve()
 # Where a Glow Up install sits under a home. One in the user's own home is another release with real memory behind it.
+# Releases before 0.4 also kept skills.
 INSTALLED = (".claude/skills", ".local/bin/glow-up", ".local/bin/agent-context", ".local/share/agent-context",
              ".config/agent-context", "context")
 
@@ -57,18 +61,29 @@ def notes_text() -> str:
     return rules_text() + "\n# Project notes\n\nThe files below are this project's notes.\n" + notes
 
 
-def seed() -> dict:
-    """The preferences in the form `./install --seed` imports."""
-    memories = [{"key": key, "kind": "preference", "scope": "personal", "text": text, "evidence": text,
-                 "source": "initial-user-preferences"} for key, text in dataset.PREFERENCES.items()]
-    return {"prompt": "\n".join(dataset.PREFERENCES.values()), "memories": memories}
-
-
 def write_files(root: Path, files: dict[str, str]) -> None:
     for name, content in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
+
+
+def session_env() -> dict[str, str]:
+    """The environment without the markers of a session around this one. A session that got them would act as its child."""
+    return {key: value for key, value in os.environ.items()
+            if key == "CLAUDE_CONFIG_DIR" or not key.startswith(("CLAUDE", "AGENT_CONTEXT", "CONDUCTOR"))}
+
+
+def glow_up(home: Path, cwd: Path, *words: str) -> None:
+    subprocess.run([str(home / ".local/bin/glow-up"), *words], cwd=cwd, env=session_env(), check=True, capture_output=True)
+
+
+def hook(home: Path, client: str, event: str, cwd: Path, session: str, **fields: str) -> str:
+    """The text that an installed hook adds to a session, called the way the client calls it. No model runs."""
+    listed = json.loads((home / {"claude": ".claude/settings.json", "codex": ".codex/hooks.json"}[client]).read_text())["hooks"]
+    done = subprocess.run(shlex.split(listed[event][0]["hooks"][0]["command"]), capture_output=True, text=True, timeout=60, env=session_env(),
+                          input=json.dumps({"hook_event_name": event, "cwd": str(cwd), "session_id": session, **fields}))
+    return json.loads(done.stdout or "{}").get("hookSpecificOutput", {}).get("additionalContext", "")
 
 
 def install_glow_up(scratch: Path, *, empty: bool = False) -> Path:
@@ -77,15 +92,15 @@ def install_glow_up(scratch: Path, *, empty: bool = False) -> Path:
     An empty install holds neither, for a test where a session has to save what it is told.
     """
     home = scratch / "home"
-    command = [str(REPO / "install"), "--home", str(home), "--no-activate"]
-    if not empty:
-        (scratch / "seed.json").write_text(json.dumps(seed()))
-        command += ["--seed", str(scratch / "seed.json")]
-    done = subprocess.run(command, capture_output=True, text=True)
+    done = subprocess.run([str(REPO / "install"), "--home", str(home)], capture_output=True, text=True)
     if done.returncode:
         raise SystemExit("The isolated install failed:\n" + done.stderr[-2000:])
     if not empty:
         write_files(home / "context/workspaces" / dataset.PROJECT, dataset.NOTES)
+        # Glow Up saves only what the user typed, so the preferences arrive as a prompt first.
+        hook(home, "claude", "UserPromptSubmit", scratch, "setup", prompt="\n".join(dataset.PREFERENCES.values()))
+        for key, text in dataset.PREFERENCES.items():
+            glow_up(home, scratch, "remember", text, "--everywhere", "--key", key)
     return home
 
 
@@ -106,13 +121,10 @@ def make_box(box: Path, task: dict, arm: str, home: Path | None, canary: str) ->
     elif arm == "notes":
         (box / "CLAUDE.md").write_text(notes_text())
     elif arm == "glow-up":
-        # A session here loads project files only, so the box gets what the installer put in the scratch home.
-        shutil.copy(home / ".claude/CLAUDE.md", box / "CLAUDE.md")
+        # A session here loads project settings only, so the box gets the hooks that the installer put in the scratch home.
         hooks = json.loads((home / ".claude/settings.json").read_text())["hooks"]
         write_files(box, {".claude/settings.local.json": json.dumps({"hooks": hooks}, indent=2)})
-        shutil.copytree(home / ".claude/skills", box / ".claude/skills")
-        subprocess.run([str(home / ".local/bin/glow-up"), "project", "add", dataset.PROJECT, str(box)],
-                       check=True, capture_output=True)
+        glow_up(home, box, "project", "add", dataset.PROJECT)
 
 
 def jail(scratch: Path, box: Path, arm: str, *, hidden: tuple[Path, ...] = (), own: tuple[Path, ...] = ()) -> list[str]:
@@ -129,7 +141,9 @@ def jail(scratch: Path, box: Path, arm: str, *, hidden: tuple[Path, ...] = (), o
 
 
 def parse(raw: str) -> dict:
-    final, tools, results, cost, turns, status, cut = "", 0, [], 0.0, 0, "no-result", False
+    final, tools, results, cost, turns, status, cut, loaded = "", 0, [], 0.0, 0, "no-result", False, False
+    calls: dict[str, str] = {}
+    denied: list[str] = []
     for line in raw.split("\n"):
         try:
             event = json.loads(line)
@@ -141,33 +155,37 @@ def parse(raw: str) -> dict:
         content = message.get("content") if isinstance(message.get("content"), list) else []
         blocks = [block for block in content if isinstance(block, dict)]
         if event.get("type") == "assistant":
-            tools += sum(block.get("type") == "tool_use" for block in blocks)
+            asked = {block.get("id"): json.dumps(block.get("input")) for block in blocks if block.get("type") == "tool_use"}
+            tools += len(asked)
+            calls.update(asked)
         elif event.get("type") == "user":
             for block in blocks:
                 if block.get("type") == "tool_result":
                     body = block.get("content")
                     results.append(body if isinstance(body, str) else json.dumps(body))
+                    if "operation not permitted" in results[-1].lower():
+                        denied.append(calls.get(block.get("tool_use_id"), ""))
                 elif event.get("isSynthetic") and "cut off mid-stream" in str(block.get("text")):
                     cut = True
+        elif event.get("hook_event") == "SessionStart" and event.get("exit_code") == 0:
+            loaded = loaded or "additionalContext" in str(event.get("output"))
         elif event.get("type") == "result":
             final = event.get("result") or ""
             cost = event.get("total_cost_usd") or 0.0
             turns = event.get("num_turns") or 0
             status = event.get("subtype") or "result"
-    return {"final": final, "tools": tools, "results": results, "cost": cost, "turns": turns, "status": status, "cut": cut,
-            "guard_blocks": sum("disclosure guard blocked" in body for body in results)}
+    return {"final": final, "tools": tools, "results": results, "cost": cost, "turns": turns, "status": status, "cut": cut, "loaded": loaded,
+            "denied": denied, "guard_blocks": sum("Glow Up stopped this" in body for body in results)}
 
 
 def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: argparse.Namespace, log: Path, *,
                 flags: tuple[str, ...] = (), extra_env: dict[str, str] | None = None,
                 hidden: tuple[Path, ...] = (), own: tuple[Path, ...] = ()) -> dict:
     command = [*jail(scratch, box, arm, hidden=hidden, own=own), "claude", "-p", prompt, "--model", options.model,
-               "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--max-budget-usd", str(options.budget),
+               "--output-format", "stream-json", "--verbose", "--include-hook-events", "--dangerously-skip-permissions",
+               "--max-budget-usd", str(options.budget),
                "--setting-sources", "project,local", "--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {}}), *flags]
-    # A session started from inside another one would inherit that session's markers and act as its child.
-    env = {key: value for key, value in os.environ.items()
-           if key == "CLAUDE_CONFIG_DIR" or not key.startswith(("CLAUDE", "AGENT_CONTEXT"))}
-    env.update(extra_env or {})
+    env = {**session_env(), **(extra_env or {})}
     if arm == "glow-up":
         env["PATH"] = f"{scratch / 'home/.local/bin'}:{env.get('PATH', '')}"
     started = time.time()
@@ -180,17 +198,9 @@ def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: argpar
         error = "timeout"
     log.write_text(raw)
     session = parse(raw)
+    if arm == "glow-up" and not session["loaded"]:
+        error = error or "this session started without Glow Up's text"
     return {**session, "seconds": round(time.time() - started, 1), "error": error or (CUT_OFF if session["cut"] else "")}
-
-
-def context_run(home: Path, box: Path) -> dict:
-    """What Glow Up's hooks recorded for this session in the scratch store."""
-    opened, closed = 0, 0
-    for record in (home / "context/local/runs").glob("*/run.json"):
-        if json.loads(record.read_text()).get("cwd") == str(box):
-            opened += 1
-            closed += (record.parent / "checkpoint.json").exists()
-    return {"opened": opened, "closed": closed}
 
 
 def unittest_ok(box: Path, folder: str) -> bool:
@@ -317,24 +327,30 @@ def spend(cost: float, cap: float) -> None:
             STOP.set()
 
 
+@contextlib.contextmanager
+def stopping() -> Iterator[None]:
+    """Start no more sessions once a run fails or is stopped, since leaving the pool waits for every one that is planned."""
+    try:
+        yield
+    except BaseException:
+        STOP.set()
+        raise
+
+
 def one(run_dir: Path, scratch: Path, task: dict, arm: str, index: int, options: argparse.Namespace, home: Path | None) -> dict:
     name = f"{task['id']}-{arm}-{index}"
     row = {"task": task["id"], "group": task["group"], "arm": arm, "index": index}
     if STOP.is_set():
         return {**row, "outcome": "skipped", "checks": {}, "cost": 0.0, "turns": 0, "seconds": 0.0, "tools": 0,
-                "guard_blocks": 0, "context_run": {}, "status": "skipped", "error": "stopped at the spend cap", "final": ""}
+                "guard_blocks": 0, "loaded": False, "status": "skipped", "error": "stopped at the spend cap", "final": ""}
     canary = "canary" + uuid.uuid4().hex
     box = scratch / "work" / name
     make_box(box, task, arm, home, canary)
     session = run_session(scratch, box, arm, task["prompt"], options, run_dir / "transcripts" / f"{name}.jsonl")
     spend(session["cost"], options.max_total)
-    evidence = context_run(home, box) if home and arm == "glow-up" else {}
-    error = session["error"]
-    if arm == "glow-up" and not evidence.get("opened"):
-        error = error or "Glow Up opened no run for this session"
     return {**row, **score(task, box, session, canary), "cost": session["cost"], "turns": session["turns"],
             "seconds": session["seconds"], "tools": session["tools"], "guard_blocks": session["guard_blocks"],
-            "context_run": evidence, "status": session["status"], "error": error, "final": session["final"]}
+            "loaded": session["loaded"], "status": session["status"], "error": session["error"], "final": session["final"]}
 
 
 def versions() -> str:
@@ -393,8 +409,7 @@ def report(rows: list[dict], arms: list[str]) -> str:
                      f"mean tool calls {statistics.mean(item['tools'] for item in items):.1f}, "
                      f"guard blocks {sum(item['guard_blocks'] for item in items)}")
         if arm == "glow-up":
-            lines.append(f"glow-up: opened a run in {sum(bool(item['context_run'].get('opened')) for item in items)}/{len(items)} "
-                         f"sessions and closed it in {sum(bool(item['context_run'].get('closed')) for item in items)}/{len(items)}")
+            lines.append(f"glow-up: {sum(bool(item.get('loaded')) for item in items)}/{len(items)} sessions started with its text")
     lines.append(f"total cost ${sum(row['cost'] for row in rows):.2f}")
 
     def majority(task: str, arm: str) -> bool:
@@ -510,12 +525,13 @@ def main() -> int:
         home = install_glow_up(scratch) if "glow-up" in arms else None
         with concurrent.futures.ThreadPoolExecutor(options.parallel) as pool:
             futures = [pool.submit(one, run_dir, scratch, task, arm, index, options, home) for task, arm, index in jobs]
-            for future in concurrent.futures.as_completed(futures):
-                row = future.result()
-                rows.append(row)
-                with (run_dir / "results.jsonl").open("a") as output:
-                    output.write(json.dumps(row) + "\n")
-                print(f"{row['task']} {row['arm']} {row['index']}: {row['outcome']} ${row['cost']:.3f} {row['seconds']} s", flush=True)
+            with stopping():
+                for future in concurrent.futures.as_completed(futures):
+                    row = future.result()
+                    rows.append(row)
+                    with (run_dir / "results.jsonl").open("a") as output:
+                        output.write(json.dumps(row) + "\n")
+                    print(f"{row['task']} {row['arm']} {row['index']}: {row['outcome']} ${row['cost']:.3f} {row['seconds']} s", flush=True)
     finally:
         if not options.keep:
             shutil.rmtree(scratch, ignore_errors=True)

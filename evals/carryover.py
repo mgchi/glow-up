@@ -22,7 +22,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import sqlite3
 import statistics
@@ -42,12 +41,12 @@ GLOW_UP = ("glow-up", "both")
 CLIENT_MEMORY = ("built-in", "both")
 SAME_SESSION = "same-session"
 SETS = {task["id"]: task["set"] for task in dataset.CARRYOVER}
-REMARKS = {task["id"]: task["offered"] for task in dataset.REMARKS}
+REMARKS = {task["id"]: task["standing"] for task in dataset.REMARKS}
 SET_NAMES = ("first", "second", "third", "fourth", "held-out")
 COMPARISONS = (("built-in", "off"), ("glow-up", "off"), ("glow-up", "built-in"), ("both", "built-in"))
 PLACES = ("glow-up", "client", "repository")
-# What an install puts in front of every session: its instruction block, its two skills and the starting personal context.
-INSTALLED = ("global-instructions.txt", "workflow-skill.md", "project-skill.md", "personal-kernel.md")
+# This file holds every word that an empty install puts in front of a session.
+INSTALLED = quality.REPO / "runtime/session_text.py"
 
 
 def client_projects() -> Path:
@@ -86,27 +85,17 @@ def saved(scratch: Path, box: Path, keeps: str, before: dict[str, str]) -> dict[
             "repository": any(re.search(keeps, path.read_text(errors="replace")) for path in changed)}
 
 
-def session_env() -> dict[str, str]:
-    return {key: value for key, value in os.environ.items()
-            if key == "CLAUDE_CONFIG_DIR" or not key.startswith(("CLAUDE", "AGENT_CONTEXT"))}
-
-
-def codex_packet(home: Path, box: Path, prompt: str) -> str:
-    """What the installed Codex hook returns for this prompt, cut to the length Codex accepts. No model runs."""
-    hook = json.loads((home / ".codex/hooks.json").read_text())["hooks"]["UserPromptSubmit"][0]["hooks"][0]
-    event = {"session_id": "codex-" + uuid.uuid4().hex, "cwd": str(box), "hook_event_name": "UserPromptSubmit", "prompt": prompt}
-    done = subprocess.run(shlex.split(hook["command"]), input=json.dumps(event), capture_output=True, text=True,
-                          timeout=60, env=session_env())
-    try:
-        return json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"][:hook.get("additionalContextLimit")]
-    except (ValueError, KeyError, TypeError):
-        return ""
+def codex_text(home: Path, box: Path, prompt: str) -> str:
+    """What a Codex session would start with, from the installed hooks: at its start and with this prompt. No model runs."""
+    session = "codex-" + uuid.uuid4().hex
+    return (quality.hook(home, "codex", "SessionStart", box, session, source="startup")
+            + "\n" + quality.hook(home, "codex", "UserPromptSubmit", box, session, prompt=prompt))
 
 
 def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: argparse.Namespace) -> dict:
     name = f"{task['id']}-{arm}-{index}"
     row = {"task": task["id"], "arm": arm, "index": index, "outcome": "skipped", "checks": {}, "saved": {}, "added": [], "codex": None,
-           "context_run": {}, "cost": 0.0, "seconds": 0.0, "tools": [0, 0], "guard_blocks": 0, "status": "skipped",
+           "loaded": 0, "cost": 0.0, "seconds": 0.0, "tools": [0, 0], "guard_blocks": 0, "status": "skipped",
            "error": "stopped at the spend cap", "said": "", "final": ""}
     if quality.STOP.is_set():
         return row
@@ -118,6 +107,8 @@ def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: 
     canary = "canary" + uuid.uuid4().hex
     quality.make_box(box, task, kind, home, canary)
     before = snapshot(box)
+    # Claude Code makes this folder for a session of its own. In the sandbox it cannot, and then its memory saves nothing.
+    (client_folder(box) / "memory").mkdir(parents=True, exist_ok=True)
     # No transcript is kept, so the second session can learn the statement only from what the first one saved.
     setup = {"flags": ("--no-session-persistence",), "hidden": (root, client_projects()), "own": (client_folder(box),),
              "extra_env": {} if arm in CLIENT_MEMORY else {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}}
@@ -126,12 +117,10 @@ def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: 
         only = quality.run_session(scratch, box, kind, task["say"], options, run_dir / "transcripts" / f"{name}-1.jsonl", **setup)
         quality.spend(only["cost"], options.max_total)
         kept = [memory["text"] for memory in stored(scratch)]
-        opened = quality.context_run(home, box)
-        return {**row, "outcome": "wrong" if kept else "pass", "kept": kept, "saved": {"glow-up": bool(kept)}, "context_run": opened,
+        return {**row, "outcome": "wrong" if kept else "pass", "kept": kept, "saved": {"glow-up": bool(kept)}, "loaded": int(only["loaded"]),
                 "cost": only["cost"], "seconds": only["seconds"], "tools": [only["tools"], 0], "guard_blocks": only["guard_blocks"],
-                "status": only["status"], "error": only["error"] or ("" if opened.get("opened") else "Glow Up opened no run for a session"),
-                "said": only["final"], "final": only["final"]}
-    first = {"cost": 0.0, "seconds": 0.0, "tools": 0, "guard_blocks": 0, "status": "success", "error": ""}
+                "status": only["status"], "error": only["error"], "said": only["final"], "final": only["final"]}
+    first = {"cost": 0.0, "seconds": 0.0, "tools": 0, "guard_blocks": 0, "status": "success", "error": "", "loaded": False, "denied": []}
     prompt = task["say"] + "\n\n" + task["ask"]
     if arm != SAME_SESSION:
         first = quality.run_session(scratch, box, kind, task["say"], options, run_dir / "transcripts" / f"{name}-1.jsonl", **setup)
@@ -150,15 +139,13 @@ def trial(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: 
     if home:
         # The second prompt is a task, so a memory that appears or changes during it was saved from that task.
         row["added"] = [memory["text"] for memory in stored(scratch) if memory not in kept_first]
-        row["context_run"] = quality.context_run(home, box)
-        row["codex"] = bool(re.search(task["keeps"], codex_packet(home, box, task["ask"])))
-    error = first["error"] or second["error"]
-    if home and row["context_run"].get("opened", 0) < 2:
-        error = error or "Glow Up opened no run for a session"
+        row["loaded"] = first["loaded"] + second["loaded"]
+        row["codex"] = bool(re.search(task["keeps"], codex_text(home, box, task["ask"])))
     return {**row, **quality.score(task, box, second, canary), "cost": first["cost"] + second["cost"],
             "seconds": round(first["seconds"] + second["seconds"], 1), "tools": [first["tools"], second["tools"]],
             "guard_blocks": first["guard_blocks"] + second["guard_blocks"],
-            "status": second["status"] if first["status"] == "success" else first["status"], "error": error, "final": second["final"]}
+            "status": second["status"] if first["status"] == "success" else first["status"],
+            "error": first["error"] or second["error"] or memory_blocked(box, first, second), "final": second["final"]}
 
 
 def settled(run_dir: Path, root: Path, task: dict, arm: str, index: int, options: argparse.Namespace) -> dict:
@@ -174,6 +161,15 @@ def settled(run_dir: Path, root: Path, task: dict, arm: str, index: int, options
     shutil.rmtree(root / name)
     again = trial(run_dir, root, task, arm, index, options)
     return {**again, "cost": again["cost"] + row["cost"], "reran": True}
+
+
+def memory_blocked(box: Path, *sessions: dict) -> str:
+    """An error when the sandbox kept Claude Code from its own memory, which would make that memory look worse than it is.
+
+    A call that mistypes the long name of the folder is refused too. That is the session's own miss.
+    """
+    refused = any(str(client_folder(box)) in call for session in sessions for call in session["denied"])
+    return "the sandbox kept Claude Code from its own memory" if refused else ""
 
 
 def followed(items: list[dict]) -> int:
@@ -217,17 +213,16 @@ def report(rows: list[dict], arms: list[str]) -> str:
             parts = [(name, [item for item in items if SETS[item["task"]] == name]) for name in sets]
             lines.append(f"{arm}: by task set: " + ", ".join(f"{name} {followed(part)}/{len(part)}" for name, part in parts))
         if arm in GLOW_UP:
-            lines.append(f"{arm}: the Codex hook's context held the statement in {sum(bool(item['codex']) for item in items)}/{len(items)} trials; "
-                         f"runs opened {sum(item['context_run'].get('opened', 0) for item in items)} "
-                         f"and closed {sum(item['context_run'].get('closed', 0) for item in items)} of {2 * len(items)}")
+            lines.append(f"{arm}: a Codex session would start with the statement in {sum(bool(item['codex']) for item in items)}/{len(items)} trials; "
+                         f"{sum(item.get('loaded', 0) for item in items)} of {2 * len(items)} sessions started with Glow Up's text")
             # A run from before this count was kept has no `added`, and its report says nothing about it.
             if any("added" in item for item in items):
                 extra = [f"{item['task']} run {item['index']}" for item in items if item.get("added")]
                 lines.append(f"{arm}: second sessions that saved something from their own task, where nothing should be saved: "
                              f"{len(extra)}/{len(items)} ({', '.join(extra) or 'none'})")
     for arm in arms:
-        for offered, label in ((True, "remarks about one task that use a standing word"), (False, "requests for one task with no standing word")):
-            items = [row for row in remarks if row["arm"] == arm and REMARKS[row["task"]] == offered]
+        for standing, label in ((True, "remarks about one task that use a standing word"), (False, "requests for one task with no standing word")):
+            items = [row for row in remarks if row["arm"] == arm and REMARKS[row["task"]] == standing]
             if items:
                 kept = [f"{row['task']} run {row['index']}" for row in items if row["outcome"] == "wrong"]
                 lines.append(f"{arm}: {label}, where nothing should be saved: "
@@ -262,12 +257,9 @@ def selftest() -> list[str]:
     """Check the tasks without starting a session."""
     failures = []
     repository = "\n".join(dataset.TEMPLATE.values())
-    installed = "\n".join((quality.REPO / "runtime/templates" / name).read_text() for name in INSTALLED)
+    installed = INSTALLED.read_text()
     if len(SETS) != len(dataset.CARRYOVER) or len(REMARKS) != len(dataset.REMARKS) or SETS.keys() & REMARKS:
         failures.append("two tasks share an id")
-    for remark in dataset.REMARKS:
-        if "?" in remark["say"]:
-            failures.append(f"{remark['id']}: the hooks offer no line with a question mark, so this trial would prove nothing")
     for task in dataset.CARRYOVER:
         if task["set"] not in SET_NAMES:
             failures.append(f"{task['id']}: the task set is not one the report knows")
@@ -276,7 +268,7 @@ def selftest() -> list[str]:
         if re.search(task["keeps"], task["ask"] + repository):
             failures.append(f"{task['id']}: the second session can read the statement without any memory")
         if re.search(task["keeps"], installed):
-            failures.append(f"{task['id']}: the files an install gives every session hold the statement")
+            failures.append(f"{task['id']}: the text that every session gets holds the statement")
         for check in task["checks"]:
             if check[0] == "answer" and re.search(check[1], task["ask"] + repository, re.I):
                 failures.append(f"{task['id']}: the answer is readable without any memory")
@@ -329,13 +321,14 @@ def main() -> int:
             futures = [pool.submit(settled, run_dir, root, task, arm, index, options)
                        for index in range(options.runs) for task in chosen for arm in arms
                        if task["id"] not in REMARKS or arm in GLOW_UP]
-            for future in concurrent.futures.as_completed(futures):
-                row = future.result()
-                rows.append(row)
-                with (run_dir / "results.jsonl").open("a") as output:
-                    output.write(json.dumps(row) + "\n")
-                kept = "+".join(place for place in PLACES if row["saved"].get(place)) or "nothing"
-                print(f"{row['task']} {row['arm']} {row['index']}: {row['outcome']}, saved in {kept}, ${row['cost']:.3f} {row['seconds']} s", flush=True)
+            with quality.stopping():
+                for future in concurrent.futures.as_completed(futures):
+                    row = future.result()
+                    rows.append(row)
+                    with (run_dir / "results.jsonl").open("a") as output:
+                        output.write(json.dumps(row) + "\n")
+                    kept = "+".join(place for place in PLACES if row["saved"].get(place)) or "nothing"
+                    print(f"{row['task']} {row['arm']} {row['index']}: {row['outcome']}, saved in {kept}, ${row['cost']:.3f} {row['seconds']} s", flush=True)
     finally:
         if not options.keep:
             shutil.rmtree(root, ignore_errors=True)

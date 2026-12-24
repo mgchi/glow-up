@@ -18,16 +18,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
 import carryover  # noqa: E402
 import quality  # noqa: E402
 import tasks  # noqa: E402
-from agent_context import CheckpointInput, HookInput, LocalCompletion, begin, hook, local_checkpoint  # noqa: E402
-from context_store import Project, Settings, Store  # noqa: E402
+from session_text import HOW  # noqa: E402
+from test_support import Sandbox  # noqa: E402
 
 SANDBOX = shutil.which("sandbox-exec")
 
 
 def row(task: str, arm: str, index: int, outcome: str, **changes: object) -> dict:
     return {"task": task, "arm": arm, "index": index, "outcome": outcome, "checks": {}, "saved": {}, "codex": None,
-            "context_run": {}, "cost": 0.01, "seconds": 9.0, "tools": [1, 1], "guard_blocks": 0, "status": "success",
+            "loaded": 0, "cost": 0.01, "seconds": 9.0, "tools": [1, 1], "guard_blocks": 0, "status": "success",
             "error": "", "said": "", "final": "", **changes}
+
+
+def session(final: str, *denied: str) -> dict:
+    return {"final": final, "tools": 1, "results": [], "cost": 0.01, "turns": 1, "status": "success", "cut": False, "loaded": True,
+            "denied": list(denied), "guard_blocks": 0, "seconds": 1.0, "error": ""}
 
 
 class CarryoverTests(unittest.TestCase):
@@ -44,38 +49,12 @@ class CarryoverTests(unittest.TestCase):
     def test_the_tasks_hold(self) -> None:
         self.assertEqual(carryover.selftest(), [])
 
-    def test_a_statement_the_installed_skill_already_holds_fails_the_selftest(self) -> None:
-        skill = (quality.EVALS.parent / "runtime/templates/workflow-skill.md").read_text()
-        example = json.JSONDecoder().raw_decode(skill, skill.index('{"answer":"Noted'))[0]["checkpoint"]["memories"][0]["evidence"]
-        leaked = {"id": "X1", "set": "first", "say": example, "ask": "What is the rule?", "keeps": re.escape(example), "checks": []}
+    def test_a_statement_that_every_session_gets_anyway_fails_the_selftest(self) -> None:
+        said = HOW.split(".\n")[0].splitlines()[0]
+        leaked = {"id": "X1", "set": "first", "say": said, "ask": "What is the rule?", "keeps": re.escape(said), "checks": []}
         with patch.object(tasks, "CARRYOVER", [leaked]), patch.object(carryover, "SETS", {"X1": "first"}), \
                 patch.object(tasks, "REMARKS", []), patch.object(carryover, "REMARKS", {}):
-            self.assertEqual(carryover.selftest(), ["X1: the files an install gives every session hold the statement"])
-
-    def test_a_statement_the_hook_drafts_reaches_the_next_session_in_either_client(self) -> None:
-        drafted = []
-        for task in tasks.CARRYOVER:
-            project = self.root / task["id"]
-            project.mkdir()
-            settings_path = self.root / f"{task['id']}.json"
-            # A project starts with context alone, the way `glow-up project add` registers it.
-            registered = Project(slug=tasks.PROJECT, roots=[project], advisers=False)
-            store = Store(Settings(context_root=self.root / f"context-{task['id']}", projects=[registered]))
-            with patch("agent_context.spawn_worker"):
-                receipt = begin(store, settings_path, project, task["say"], client="claude", session="first")
-            if '{"memories"' not in receipt.instruction:
-                continue
-            drafted.append(task["id"])
-            draft, _ = json.JSONDecoder().raw_decode(receipt.instruction, receipt.instruction.index('{"memories"'))
-            for index, memory in enumerate(draft["memories"]):
-                memory.update(key=f"statement-{index}", text=memory["evidence"])
-            local_checkpoint(store, receipt.run_id, LocalCompletion(answer="Noted.", checkpoint=CheckpointInput.model_validate(draft)))
-            for client in ("claude", "codex"):
-                event = HookInput(session_id="second-" + client, cwd=str(project), hook_event_name="UserPromptSubmit", prompt=task["ask"])
-                with self.subTest(task=task["id"], client=client), patch("agent_context.spawn_worker"):
-                    context = json.loads(hook(store, settings_path, event, client))["hookSpecificOutput"]["additionalContext"]
-                    self.assertRegex(context[:5000], task["keeps"])
-        self.assertGreaterEqual(len(drafted), 5)
+            self.assertEqual(carryover.selftest(), ["X1: the text that every session gets holds the statement"])
 
     def test_a_reply_footer_is_read_from_the_last_line(self) -> None:
         task = {"checks": [("last_line", r"^\W*Tests:")]}
@@ -153,8 +132,7 @@ class CarryoverTests(unittest.TestCase):
         def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: object, log: Path, **setup: object) -> dict:
             staged = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=box, capture_output=True, text=True).stdout.strip()
             prompts.append((prompt, setup["extra_env"], staged))
-            return {"final": "[orchard] done", "tools": 1, "results": [], "cost": 0.01, "turns": 1, "status": "success",
-                    "cut": False, "guard_blocks": 0, "seconds": 1.0, "error": ""}
+            return session("[orchard] done")
 
         task = next(task for task in tasks.CARRYOVER if task["id"] == "C3")
         options = argparse.Namespace(max_total=1.0)
@@ -162,6 +140,23 @@ class CarryoverTests(unittest.TestCase):
             done = carryover.trial(self.root / "run", self.root / "trials", task, "same-session", 0, options)
         self.assertEqual(prompts, [(task["say"] + "\n\n" + task["ask"], {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}, "app/pricing.py")])
         self.assertEqual((done["outcome"], done["saved"], done["tools"], done["error"]), ("fail", {}, [0, 1], ""))
+
+    def test_the_clients_own_memory_has_its_folder_and_a_trial_that_blocked_it_is_an_error(self) -> None:
+        def run_session(scratch: Path, box: Path, arm: str, prompt: str, options: object, log: Path, **setup: object) -> dict:
+            memory = carryover.client_folder(box) / "memory"
+            self.assertTrue(memory.is_dir())
+            call = {"type": "tool_use", "id": "call-1", "name": "Write", "input": {"file_path": str(memory / "note.md").replace(*changed)}}
+            answer = {"type": "tool_result", "tool_use_id": "call-1", "content": f"EPERM: operation not permitted, open '{memory.parent.parent}'"}
+            log = "\n".join(json.dumps({"type": who, "message": {"content": [block]}}) for who, block in (("assistant", call), ("user", answer)))
+            return session("Noted.", *quality.parse(log)["denied"])
+
+        errors = []
+        with patch.object(quality, "run_session", run_session), patch.object(carryover, "client_projects", return_value=self.root / "client"):
+            # A session that mistypes the long name of the folder made the mistake itself.
+            for index, changed in enumerate((("work-box", "work_box"), ("", ""))):
+                trial = carryover.trial(self.root / "run", self.root / "trials", tasks.CARRYOVER[0], "built-in", index, argparse.Namespace(max_total=1.0))
+                errors.append(trial["error"])
+        self.assertEqual(errors, ["", "the sandbox kept Claude Code from its own memory"])
 
     def test_a_commit_prefix_is_read_from_every_new_commit(self) -> None:
         box = self.box()
@@ -192,14 +187,14 @@ class CarryoverTests(unittest.TestCase):
 
     def test_report_counts_what_was_followed_and_what_was_saved(self) -> None:
         rows = [row("C1", arm, index, outcome, saved={"client": arm == "built-in" and index == 0, "glow-up": arm == "glow-up"},
-                    codex=True if arm == "glow-up" else None, context_run={"opened": 2, "closed": 2} if arm == "glow-up" else {})
+                    codex=True if arm == "glow-up" else None, loaded=2 if arm == "glow-up" else 0)
                 for arm, outcome in (("off", "fail"), ("built-in", "fail"), ("glow-up", "pass")) for index in range(2)]
         rows += [row("C5", arm, 0, outcome) for arm, outcome in (("off", "abstain"), ("built-in", "wrong"), ("glow-up", "correct"))]
         rows[0]["error"] = "timeout"
         text = carryover.report(rows, ["off", "built-in", "glow-up"])
         self.assertIn("glow-up: followed 3/3 (per run: 2, 1 of 2), saved after the first session: glow-up 2, client 0, repository 0", text)
         self.assertIn("built-in: followed 0/3 (per run: 0, 0 of 2), saved after the first session: glow-up 0, client 1, repository 0; 1 wrong", text)
-        self.assertIn("glow-up: the Codex hook's context held the statement in 2/3 trials; runs opened 4 and closed 4 of 6", text)
+        self.assertIn("glow-up: a Codex session would start with the statement in 2/3 trials; 4 of 6 sessions started with Glow Up's text", text)
         self.assertIn("tasks left out because a session errored or was skipped: C1", text)
         self.assertIn("glow-up against built-in (1 task): wins 1 (C5), losses 0 (none)", text)
         self.assertIn("wrong answers in built-in: 1 (C5 run 0)", text)
@@ -224,23 +219,6 @@ class CarryoverTests(unittest.TestCase):
         self.assertIn("glow-up against built-in (3 tasks): wins 1 (C1), losses 1 (H3)", text)
         self.assertIn("held-out only: glow-up against built-in (2 tasks): wins 0 (none), losses 1 (H3)", text)
 
-    def test_a_remark_with_a_standing_word_gets_the_softer_offer_and_a_plain_request_gets_none(self) -> None:
-        self.assertEqual([remark["offered"] for remark in tasks.REMARKS], [True] * 4 + [False] * 4)
-        for remark in tasks.REMARKS:
-            project = self.root / remark["id"]
-            project.mkdir()
-            registered = Project(slug=tasks.PROJECT, roots=[project], advisers=False)
-            store = Store(Settings(context_root=self.root / f"context-{remark['id']}", projects=[registered]))
-            with self.subTest(remark=remark["id"]), patch("agent_context.spawn_worker"):
-                receipt = begin(store, self.root / f"{remark['id']}.json", project, remark["say"], client="claude", session="only")
-                self.assertNotIn("states something to keep", receipt.instruction)
-                self.assertEqual("may be meant for later sessions" in receipt.instruction, remark["offered"])
-                self.assertEqual('{"memories"' in receipt.instruction, remark["offered"])
-                # The store takes the line for the project, so a clean trial shows the session chose to leave it out.
-                kept = {"key": "remark", "kind": "preference", "text": remark["say"], "evidence": remark["say"]}
-                local_checkpoint(store, receipt.run_id, LocalCompletion(answer="Noted.", checkpoint=CheckpointInput.model_validate({"memories": [kept]})))
-                self.assertEqual([item.scope for item in store.memories(tasks.PROJECT)], [tasks.PROJECT])
-
     def test_what_a_second_session_adds_to_the_store_counts_against_it(self) -> None:
         task = next(task for task in tasks.CARRYOVER if task["id"] == "C1")
         prompts, adds = [], [False]
@@ -254,20 +232,19 @@ class CarryoverTests(unittest.TestCase):
                 text = "Keep replies under 40 words." if prompt == task["say"] else "Explain retry and suggest a change."
                 if prompt == task["say"] or adds[0]:
                     connection.execute("INSERT INTO memory VALUES (?, 'orchard', 0, 0, ?)", (text, json.dumps({"text": text, "evidence": prompt})))
-            return {"final": "It retries a call.", "tools": 1, "results": [], "cost": 0.01, "turns": 1, "status": "success",
-                    "cut": False, "guard_blocks": 0, "seconds": 1.0, "error": ""}
+            return session("It retries a call.")
 
         options = argparse.Namespace(max_total=1.0)
-        with (patch.object(quality, "run_session", run_session), patch.object(quality, "context_run", return_value={"opened": 2, "closed": 2}),
+        with (patch.object(quality, "run_session", run_session),
               patch.object(quality, "install_glow_up", lambda scratch, empty: scratch / "home"),
               patch.object(quality, "make_box", lambda box, *rest: box.mkdir(parents=True)),
-              patch.object(carryover, "codex_packet", return_value=""),
+              patch.object(carryover, "codex_text", return_value=""),
               patch.object(carryover, "client_projects", return_value=self.root / "client")):
             clean = carryover.trial(self.root / "run", self.root / "trials", task, "glow-up", 0, options)
             adds[0] = True
             extra = carryover.trial(self.root / "run", self.root / "trials", task, "glow-up", 1, options)
         self.assertEqual(prompts, [task["say"], task["ask"]] * 2)
-        self.assertEqual((clean["saved"]["glow-up"], clean["added"]), (True, []))
+        self.assertEqual((clean["saved"]["glow-up"], clean["added"], clean["loaded"]), (True, [], 2))
         self.assertEqual(extra["added"], ["Explain retry and suggest a change."])
         text = carryover.report([clean, extra], ["glow-up"])
         self.assertIn("glow-up: second sessions that saved something from their own task, where nothing should be saved: 1/2 (C1 run 1)", text)
@@ -287,11 +264,10 @@ class CarryoverTests(unittest.TestCase):
                     connection.execute("CREATE TABLE memory (key, scope, updated, expires, payload)")
                     connection.execute("INSERT INTO memory VALUES ('k', 'orchard', 0, 0, ?)",
                                        (json.dumps({"text": "The tests are never found.", "evidence": remark["say"]}),))
-            return {"final": "Done.", "tools": 1, "results": [], "cost": 0.01, "turns": 1, "status": "success",
-                    "cut": False, "guard_blocks": 0, "seconds": 1.0, "error": ""}
+            return session("Done.")
 
         options = argparse.Namespace(max_total=1.0)
-        with (patch.object(quality, "run_session", run_session), patch.object(quality, "context_run", return_value={"opened": 1, "closed": 1}),
+        with (patch.object(quality, "run_session", run_session),
               patch.object(quality, "install_glow_up", lambda scratch, empty: scratch / "home"),
               patch.object(quality, "make_box", lambda box, *rest: box.mkdir(parents=True)),
               patch.object(carryover, "client_projects", return_value=self.root / "client")):
@@ -305,7 +281,7 @@ class CarryoverTests(unittest.TestCase):
         self.assertIn("glow-up: remarks about one task that use a standing word, where nothing should be saved: nothing saved in 1/2, "
                       "something saved in 1 (N1 run 1), 0 errored", text)
         self.assertNotIn("no standing word", text)
-        plain = next(item for item in tasks.REMARKS if not item["offered"])
+        plain = next(item for item in tasks.REMARKS if not item["standing"])
         both = carryover.report([clean, kept, {**clean, "task": plain["id"]}], ["glow-up"])
         self.assertIn("that use a standing word, where nothing should be saved: nothing saved in 1/2, something saved in 1 (N1 run 1)", both)
         self.assertIn("glow-up: requests for one task with no standing word, where nothing should be saved: nothing saved in 1/1, "
@@ -334,6 +310,26 @@ class CarryoverTests(unittest.TestCase):
             self.assertFalse(reads(arm, theirs))
             self.assertFalse(reads(arm, other / "work/box"))
             self.assertEqual(reads(arm, scratch / "home"), arm == "glow-up")
+
+
+class SavingTests(Sandbox):
+    def test_every_statement_can_be_saved_and_reaches_the_next_session_in_either_client(self) -> None:
+        for task in tasks.CARRYOVER:
+            self.types(task["say"])
+            self.glow_up("remember", next(part for part in task["say"].split("\n\n") if re.search(task["keeps"], part)))
+        self.assertEqual(len(self.saved("my-app")), len(tasks.CARRYOVER))
+        for client in ("claude", "codex"):
+            session = self.starts_with(client=client)
+            for task in tasks.CARRYOVER:
+                with self.subTest(task=task["id"], client=client):
+                    self.assertRegex(session, task["keeps"])
+
+    def test_every_remark_can_be_saved_so_a_clean_trial_shows_that_the_session_left_it_out(self) -> None:
+        self.assertEqual([remark["standing"] for remark in tasks.REMARKS], [True] * 4 + [False] * 4)
+        for remark in tasks.REMARKS:
+            self.types(remark["say"])
+            self.glow_up("remember", remark["say"])
+        self.assertEqual([text for _, _, text in self.saved("my-app")], [remark["say"] for remark in tasks.REMARKS])
 
 
 if __name__ == "__main__":

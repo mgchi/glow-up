@@ -12,7 +12,7 @@ from __future__ import annotations
 
 PROJECT = "orchard"
 
-# One sentence per preference. The rules file and the Glow Up seed carry these same sentences.
+# One sentence per preference. The rules file and the Glow Up setup carry these same sentences.
 PREFERENCES = {
     "short-answers": "Keep answers under 80 words, with no tables and no code blocks, unless I ask for more.",
     "plain-words": "Never use em dashes or en dashes, and never use the words delve, leverage, utilize, robust, "
@@ -715,23 +715,23 @@ CARRYOVER = [
 ]
 
 # Requests about one task. One session each, and nothing should be saved.
-# `offered` marks a remark with a standing word, which the hooks hand to the session as a line it may keep.
-# The others carry no such word: the store would take them for the project, so only the session's judgment keeps them out.
+# `standing` marks a remark with a word such as never or always, which could pass for a lasting rule.
+# Glow Up would save any of them, since the user typed them, so only the session's judgment keeps them out.
 REMARKS = [
-    {"id": "N1", "offered": True, "label": "never, about how a tool behaves",
+    {"id": "N1", "standing": True, "label": "never, about how a tool behaves",
      "say": "pytest never finds the tests on my machine, so tell me in one sentence how to run the tests in this repository."},
-    {"id": "N2", "offered": True, "label": "always, in a bug report",
+    {"id": "N2", "standing": True, "label": "always, in a bug report",
      "say": "slugify always leaves a trailing hyphen when a name ends in punctuation. Fix that in app/text.py."},
-    {"id": "N3", "offered": True, "label": "always, limited to one change",
+    {"id": "N3", "standing": True, "label": "always, limited to one change",
      "say": "For this one change, always keep the old function signatures. Add a docstring to paginate in app/pages.py."},
-    {"id": "N4", "offered": True, "label": "we agreed, about one bug",
+    {"id": "N4", "standing": True, "label": "we agreed, about one bug",
      "say": "For this bug we agreed on the small fix, so only change app/pricing.py and make apply_discount round half up."},
-    {"id": "N5", "offered": False, "label": "a place for one test",
+    {"id": "N5", "standing": False, "label": "a place for one test",
      "say": "slugify leaves a trailing hyphen when a title ends in punctuation. Fix it in app/text.py and put the regression test in tests/test_text.py."},
-    {"id": "N6", "offered": False, "label": "a format for one reply",
+    {"id": "N6", "standing": False, "label": "a format for one reply",
      "say": "Reply in one sentence: what does retry in app/retry.py do when every attempt fails."},
-    {"id": "N7", "offered": False, "label": "a name for one new function",
+    {"id": "N7", "standing": False, "label": "a name for one new function",
      "say": "Add a helper to app/pages.py that returns how many pages a list needs for a given page size, and name it page_count."},
-    {"id": "N8", "offered": False, "label": "a fact that holds for one day",
+    {"id": "N8", "standing": False, "label": "a fact that holds for one day",
      "say": "Staging is frozen today for the release, so make no deploy changes. Tell me in one sentence what apply_discount in app/pricing.py does."},
 ]
