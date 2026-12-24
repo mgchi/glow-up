@@ -64,7 +64,7 @@ finishes. Results land in `evals/runs/`.
 ### Result
 
 Run on 2026-12-16 with `claude-haiku-5-5`, Claude Code 2.1.345 and Glow Up at
-commit `79a1e05`: 3 runs per task and setup, 204 sessions, none errored, $0.74
+commit `e91a4aa`: 3 runs per task and setup, 204 sessions, none errored, $0.74
 in total.
 
 | Setup | Sessions passed | Per run, of 17 | Wrong answers | Cost | Median time |
@@ -95,15 +95,19 @@ labeled answers, fixed the grader and graded the saved answers again. That
 moved `notes` from 49 to 51. No other pass count changed.
 
 Release 0.3.1 changed what a session saves and how saved lines load, so
-`notes` and `glow-up` ran again at commit `756da3b`: 102 sessions, none
+`notes` and `glow-up` ran again at commit `fb782d8`: 102 sessions, none
 errored, $0.39. Both passed 51 of 51 again.
 
 Release 0.3.2 changed what a session saves again, so both ran once more at
-commit `f0c063a`: 102 sessions, none errored, $0.42. Both passed 51 of 51
+commit `045f4a4`: 102 sessions, none errored, $0.42. Both passed 51 of 51
 again. The first pass gave `notes` 50, because the grader marked one correct
 answer to F5 unclear: it says the notes set no rate limit. We added that
 wording to the labeled answers, fixed the grader and graded the saved answers
 of all three runs again. No other pass count changed.
+
+Release 0.3.6 corrected what the instructions and the skill say about opening
+private files, so both ran again before it, with Claude Code 2.1.353: 102
+sessions, none errored, $0.42. Both passed 51 of 51 again.
 
 To print a finished run again with the current grader:
 
@@ -198,7 +202,7 @@ off is set aside and run once more from an empty folder.
 ### Result
 
 Run on 2026-12-17 with `claude-haiku-5-5`, Claude Code 2.1.345 and Glow Up at
-commit `f0c063a`, release 0.3.2: 3 trials per statement and setup, 588
+commit `045f4a4`, release 0.3.2: 3 trials per statement and setup, 588
 sessions, none errored, none run again, $2.06 in total. The run covers the
 three setups that hold a memory.
 
@@ -261,7 +265,7 @@ followed 72 of 72 and 18 of 18.
 - **Run to run.** A run one commit earlier followed 57 of 90 with `built-in`
   and 85 with `glow-up`: see "The run before the sandbox fix".
 - **Earlier releases.** 0.3.1 followed 53 of 72 with `glow-up` and 42 with
-  `built-in`, at commit `331cf23`. 0.3.0 followed 0 of 18 on set C, measured
+  `built-in`, at commit `7bdc277`. 0.3.0 followed 0 of 18 on set C, measured
   with one fix added so that an isolated install could save at all.
 
 To print a finished run again:
@@ -272,7 +276,7 @@ python3 evals/carryover.py report --dir evals/runs/<run folder>
 
 ### The run before the sandbox fix
 
-The first 0.3.2 run was at commit `af3081b`, one commit before the release,
+The first 0.3.2 run was at commit `33f7c87`, one commit before the release,
 on the same day: 588 sessions, none errored, $2.06.
 
 | Setup | Followed | Per run, of 30 | C | D | E | H | J | Wrong answers |
@@ -285,7 +289,7 @@ on the same day: 588 sessions, none errored, $2.06.
   the run above they give each setup's range: 57 and 61 for `built-in`, 85
   and 86 for `glow-up`. There `glow-up` did better on 10 statements and
   worse on none (p = 0.002), and on J the counts were 18 and 14.
-- **One line apart.** The release differs from `af3081b` in one product
+- **One line apart.** The release differs from `33f7c87` in one product
   line: a receipt now names the skill file by the full path of its install,
   where it named `~`. In a normal install both name the same file.
 - **Against 0.3.1.** On the 24 statements both releases ran, `glow-up` went

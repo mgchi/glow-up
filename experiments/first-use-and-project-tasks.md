@@ -34,7 +34,7 @@ disposable directories. The participant used a modeled terminal and client UI.
 The test assumed the prerequisites were installed and modeled sign-in and hook
 approval. Turn counts describe model interactions. Human completion time,
 native dialog wording, and fresh dependency downloads were outside this test.
-The tested quick start and runtime are in [commit efb8317](https://github.com/mgchi/glow-up/commit/efb8317987bf703cf98f0456bd0a97799e6f4b48).
+The tested quick start and runtime are in [commit bb2161e](https://github.com/mgchi/glow-up/commit/bb2161ed299c06a086dea4011906da5d34a63019).
 
 A separate headless run with the native Claude Code CLI fired the installed
 prompt hook and emitted the confirmation in its event stream. The isolated
