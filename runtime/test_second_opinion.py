@@ -136,6 +136,8 @@ class OpinionTests(Sandbox):
 
     def test_a_command_that_is_stopped_ends_the_paid_calls_it_started(self) -> None:
         self.mode(claude='slow', codex='slow')
+        # A shell's background job ignores SIGINT and so does all it starts, unless something handles the signal in between.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         for sent in (signal.SIGINT, signal.SIGTERM):
             with self.subTest(sent=sent.name):
                 (self.home / 'child').unlink(missing_ok=True)
