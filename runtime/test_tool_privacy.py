@@ -1450,7 +1450,9 @@ class WhatACommitTakesTests(unittest.TestCase):
         (self.repo / "tracked.md").write_text("Other notes.\n")
         self.git("add", "tracked.md")
         self.save("Main")
-        subprocess.run(["git", "-C", str(self.repo), "merge", "side"], capture_output=True, check=False)
+        # Git starts no merge before it knows who would commit it, and a new computer has no name set.
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "merge", "side"],
+                       capture_output=True, check=False)
         self.assertIn("unmerged-staged-file", self.answer("git commit -m Public"))
 
     def test_files_on_disk_have_size_and_time_limits(self) -> None:
