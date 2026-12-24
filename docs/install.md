@@ -42,8 +42,11 @@ Git worktrees and its subfolders. Codex then starts work there without its
 untrusted. If the setting cannot be saved safely, the command prints the line
 to add to `~/.codex/config.toml`.
 
-Codex asks you to approve the installed hooks once, in `/hooks`. Codex can
-also stop at start on its update notice. Setting
+Codex asks you to approve the installed hooks once, in `/hooks`. It approves a
+hook in its place in `~/.codex/hooks.json` and skips one that has moved, so an
+update leaves each hook where it is.
+
+Codex can also stop at start on its update notice. Setting
 `check_for_update_on_startup = false` in `~/.codex/config.toml` turns that
 off.
 
@@ -88,7 +91,8 @@ The first command lists what would change and changes nothing. `--apply`:
 
 - Removes the Glow Up hooks from your Claude Code and Codex configuration and
   the managed section from each global instruction file. Your other hooks and
-  text stay, and each edited file is backed up first.
+  text stay, and each edited file is backed up first. In Codex, hooks that came
+  after Glow Up's move up, so approve those again in `/hooks`.
 - Stops and removes the macOS cleanup job.
 - Removes the two skills, their links, the refresh script, both commands and
   the runtime. A `project-context` skill you edited stays.

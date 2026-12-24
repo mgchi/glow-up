@@ -241,20 +241,26 @@ def merge_hooks(document: JsonDocument, client: Literal['claude', 'codex'], cli:
         entries = hooks.setdefault(event, [])
         if not isinstance(entries, list):
             raise ValueError(f'{event} hooks must be a list')
-        preserved: list[JsonValue] = []
+        ours: dict[str, JsonValue] = {'type': 'command', 'command': command, 'timeout': 10}
+        if client == 'codex' and event in {'SessionStart', 'UserPromptSubmit'}:
+            ours['additionalContextLimit'] = 5000
+        merged: list[JsonValue] = []
+        placed = False
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get('hooks'), list):
                 raise ValueError(f'Invalid {event} hook group')
-            handlers = entry['hooks']
-            remaining = [handler for handler in handlers if not isinstance(handler, dict) or handler.get('command') != command]
-            if len(remaining) == len(handlers):
-                preserved.append(entry)
-            elif remaining:
-                preserved.append({**entry, 'hooks': remaining})
-        handler: dict[str, JsonValue] = {'type': 'command', 'command': command, 'timeout': 10}
-        if client == 'codex' and event in {'SessionStart', 'UserPromptSubmit'}:
-            handler['additionalContextLimit'] = 5000
-        hooks[event] = [*preserved, {'hooks': [handler]}]
+            found = [isinstance(handler, dict) and handler.get('command') == command for handler in entry['hooks']]
+            others = [handler for handler, own in zip(entry['hooks'], found, strict=True) if not own]
+            if not any(found):
+                merged.append(entry)
+            elif not placed and (not others or 'matcher' not in entry):
+                # Codex approves a hook in its place in the list, so an update must move none.
+                place = found.index(True)
+                merged.append({**(entry if others else {}), 'hooks': [*others[:place], ours, *others[place:]]})
+                placed = True
+            elif others:
+                merged.append({**entry, 'hooks': others})
+        hooks[event] = merged if placed else [*merged, {'hooks': [ours]}]
     return result
 
 

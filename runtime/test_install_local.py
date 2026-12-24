@@ -66,6 +66,39 @@ class InstallTests(unittest.TestCase):
                 guard = json.loads(document.read_text())['hooks']['PreToolUse'][-1]['hooks'][0]
                 self.assertGreaterEqual(guard['timeout'] - GUARD_SECONDS, 2)
 
+    def test_an_update_leaves_every_hook_in_its_place(self) -> None:
+        # Codex approves a hook in its place in the list and skips one that moved.
+        install(self.home)
+        later = {'type': 'command', 'command': 'later-guard'}
+        wanted = {}
+        for document in (self.claude, self.hooks):
+            content = json.loads(document.read_text())
+            for groups in content['hooks'].values():
+                groups[-1]['hooks'].append(later)
+                groups.append({'matcher': '^Bash$', 'hooks': [later]})
+            wanted[document] = json.dumps(content)
+            for groups in content['hooks'].values():
+                groups[-2]['hooks'][0]['timeout'] = 5
+            atomic_text(document, json.dumps(content))
+        install(self.home)
+        for document, content in wanted.items():
+            with self.subTest(document=document.name):
+                self.assertEqual(json.loads(document.read_text()), json.loads(content))
+        self.assertEqual(install(self.home).changed_files, [])
+
+    def test_an_update_lifts_a_limit_that_someone_put_on_the_guard(self) -> None:
+        install(self.home)
+        content = json.loads(self.hooks.read_text())
+        guard = content['hooks']['PreToolUse'][-1]
+        later = {'type': 'command', 'command': 'later-guard'}
+        for others in ([], [later]):
+            with self.subTest(others=others):
+                content['hooks']['PreToolUse'] = [{'matcher': '^Bash$', 'hooks': [*guard['hooks'], *others]}]
+                atomic_text(self.hooks, json.dumps(content))
+                install(self.home)
+                kept = [{'matcher': '^Bash$', 'hooks': others}] if others else []
+                self.assertEqual(json.loads(self.hooks.read_text())['hooks']['PreToolUse'], [*kept, guard])
+
     def test_install_preserves_models_hooks_comments_and_rules(self) -> None:
         result = install(self.home, seed_path=self.seed_path)
         claude = json.loads(self.claude.read_text())
