@@ -11,6 +11,10 @@ trap 'exit 143' TERM
 check_home=$check_directory/home
 check_python=$check_home/.local/share/agent-context/.venv/bin/python
 
+# No test may lean on the Git settings of whoever runs it. A new computer has none, not even a name.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.useConfigOnly GIT_CONFIG_VALUE_0=true
+
 cd "$check_source"
 echo 'Checking installation in a temporary home...'
 if ! ./install --home "$check_home" --no-activate > "$check_directory/first-install.log"; then
