@@ -1,25 +1,56 @@
-#!/usr/bin/env python3
-"""Run the unit tests under a folder and leave a file once every one of them has run and passed.
+#!/usr/bin/env -S uv run --quiet --no-project --python 3.14 python
+"""Run every test file in the given folders, each in a process of its own and as many at a time as the computer has cores.
 
-A test can end the whole run early with exit code 0, so the file says what the exit code cannot.
+A test can end its process early with exit code 0, so each process also leaves a file once its last test has run and passed.
 """
 
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-def main() -> int:
-    if len(sys.argv) != 3:
-        print("usage: unit-tests <folder> <file to leave>", file=sys.stderr)
-        return 2
-    folder, passed = sys.argv[1], Path(sys.argv[2])
-    # The tests find the arguments `python -m unittest` would leave them.
-    sys.argv = ["python -m unittest", "discover", "-s", folder, "-q"]
-    result = unittest.main(module=None, exit=False).result
+def run_one(file: Path, passed: Path) -> int:
+    sys.path.insert(0, str(file.parent))
+    result = unittest.main(module=file.stem, argv=["unittest", "-q"], exit=False).result
     if not result.wasSuccessful() or not result.testsRun:
         return 1
-    passed.touch()
+    passed.write_text(str(result.testsRun))
+    return 0
+
+
+def command(file: Path) -> list[str]:
+    needs = file.parent / "requirements.txt"
+    # uv gives a test the packages that its folder asks for, as it does for the job itself.
+    python = ["uv", "run", "--quiet", "--no-project", "--python", sys.executable, "--with-requirements", str(needs), "python"] if needs.exists() else [sys.executable]
+    return [*python, str(Path(__file__).resolve()), "--one", str(file)]
+
+
+def main() -> int:
+    if sys.argv[1:2] == ["--one"]:
+        return run_one(Path(sys.argv[2]), Path(sys.argv[3]))
+    if len(sys.argv) < 2:
+        print("usage: unit-tests <folder or test file>...", file=sys.stderr)
+        return 2
+    given = [Path(name).resolve() for name in sys.argv[1:]]
+    files = sorted({file for path in given for file in ([path] if path.is_file() else path.rglob("test_*.py")) if file.name != "test_support.py"})
+    total, failed = 0, []
+    with tempfile.TemporaryDirectory() as temporary, ThreadPoolExecutor(os.cpu_count()) as pool:
+        marks = [Path(temporary, str(number)) for number in range(len(files))]
+        done = pool.map(lambda file, mark: subprocess.run([*command(file), str(mark)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False), files, marks)
+        for file, mark, result in zip(files, marks, done):
+            if mark.exists():
+                total += int(mark.read_text())
+            else:
+                failed.append(file.name)
+                print(f"{result.stdout}\n{file} did not pass all of its tests (exit code {result.returncode}).", file=sys.stderr)
+    if failed or not files:
+        print(f"Failed: {', '.join(failed) or 'there are no tests here'}.", file=sys.stderr)
+        return 1
+    print(f"Passed: {total} tests in {len(files)} files.")
     return 0
 
 

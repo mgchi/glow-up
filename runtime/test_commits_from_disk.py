@@ -1,0 +1,112 @@
+"""What the guard finds in the files that a command stages before it commits."""
+
+import unittest
+
+from test_commits import WORDS, CommitTests
+from test_support import PASSAGE
+
+
+class UnstagedTests(CommitTests):
+    def test_a_commit_that_stages_on_its_own_takes_changed_files(self) -> None:
+        self.write(self.app / 'tracked.md', PASSAGE)
+        self.assert_stopped(WORDS, 'git commit -a -m Public', 'git commit -am Public', 'git commit -m Public &>/dev/null -a', 'git commit -m Public 2>&1 -a', 'git commit -m Public >&2 -a', 'git commit -m Public -a 2>&1',
+                            '(git commit -am Public) && git push', 'git commit --allow-empty -m First && (git commit -am Public)', 'git commit --allow-empty -m First && ((/usr/bin/git commit -am Public))',
+                            'cat <(git commit -am Public) && git push', 'git push origin $(git commit -am Public)', 'command git commit -am Public', ['git', 'commit', '-am', 'Public'], ['git', 'commit', '-m', 'git push later', '-a'])
+        # From another folder, so that the file reaches the guard only through what the commit takes.
+        self.assert_stopped(WORDS, *(f'{self.there} {options}' for options in (
+            f'--all -F {self.message}', '-qam Public', '-qa --amend --no-edit', '--amend -a --no-edit', '-m Public tracked.md', '-m Public -- tracked.md', '-i tracked.md -m Public', '--only tracked.md -m Public')), cwd=self.home)
+
+    def test_a_commit_of_what_is_staged_leaves_other_files_alone(self) -> None:
+        self.write(self.app / 'tracked.md', PASSAGE)
+        self.write(self.app / 'scratch.md', PASSAGE)
+        self.assert_goes('git commit -m Public', f'{self.there} -F {self.message}', 'git commit --amend --no-edit', 'git commit -q -m Public --no-verify', 'git commit --message=Public --date=now', 'git commit -m Public && git push',
+                         'git commit -m Public; git status', 'git push && git commit -m Public', 'git commit -m Public 2>&1', 'git commit -m Public 2>&1 | tail -3', 'git commit -m Public >/dev/null 2>&1', 'git commit -m Public &> /dev/null',
+                         'git commit -m Public 2>/dev/null < /dev/null', 'git commit -m Public \t >/dev/null' + ' ' * 12 + '2>&1', 'git commit -qm Public', 'git commit -nqsm Public', 'git commit -vmPublic', 'git commit -mamend',
+                         f'{self.there} -qF {self.message}', 'git add folder && git commit -m Public', 'git add folder/inner.md && git commit -m Public', ['bash', '-lc', 'git commit -m Public'])
+
+    def test_a_commit_that_stages_on_its_own_leaves_new_files_alone(self) -> None:
+        self.write(self.app / 'scratch.md', PASSAGE)
+        self.write(self.app / 'tracked.md', 'My own notes, with one more line.\n')
+        self.assert_goes('git commit -a -m Public', 'git commit -m Public tracked.md', 'git add tracked.md && git commit -m Public')
+
+    def test_a_commit_after_an_add_takes_new_and_changed_files(self) -> None:
+        self.write(self.app / 'scratch.md', PASSAGE)
+        everything = ('git add -A && git commit -m Public', 'git add . ; git commit -m Public', 'git add -A\ngit commit -m Public', 'git add scratch.md && git commit -m Public && git push', '(git add -A; git commit -m Public)',
+                      'until git commit -m Public; do git add -A; done', 'git stage scratch.md && git commit -m Public', 'git add *.md && git commit -m Public', 'git add "$FILE" && git commit -m Public',
+                      'git add {scratch,tracked}.md && git commit -m Public', f'cd {self.app} && git add -A && git commit -m Public', f'git -C {self.app} add -A && {self.there} -m Public', f'git add {self.app}/scratch.md && git commit -m Public')
+        self.assert_stopped(f'{WORDS} note.md, which is private, in scratch.md', *everything)
+        self.assert_stopped(WORDS, 'cd code/my-app && git add -A && git commit -m Public', cwd=self.home)
+        (self.app / 'scratch.md').unlink()
+        self.assert_goes(*everything)
+        self.write(self.app / 'tracked.md', PASSAGE)
+        self.assert_stopped(WORDS, 'git add -u && git commit -m Public', *everything[:3])
+
+    def test_text_that_the_last_commit_holds_is_not_new_on_disk(self) -> None:
+        self.write(self.app / 'tracked.md', PASSAGE)
+        self.commit_all('Holds the words')
+        self.write(self.app / 'tracked.md', f'{PASSAGE}\nOne more line of my own.\n')
+        self.write(self.app / 'folder/copy.md', PASSAGE)
+        self.assert_goes('git commit -a -m Public', 'git add -A && git commit -m Public')
+
+    def test_a_pattern_stands_for_whatever_file_is_there(self) -> None:
+        taking = ('git commit -m Public *.md', 'git commit -m Public -- track?d.md', 'git commit -m Public {tracked,folder/inner}.md', 'git add {tracked,note}.* && git commit -m Public && git push', 'git add *.txt *.md && git commit -m Public')
+        self.write(self.app / 'tracked.md', 'My own notes, with one more line.\n')
+        self.assert_goes(*taking)
+        self.write(self.app / 'tracked.md', PASSAGE)
+        self.assert_stopped(WORDS, *taking)
+        self.assert_goes('git commit --fixup HEAD^', 'git commit -C HEAD@{1}', 'git commit --fixup=HEAD^', 'git commit -m fix#12')
+
+    def test_an_ignored_file_is_taken_only_by_force(self) -> None:
+        self.write(self.app / '.gitignore', 'aside/\n')
+        self.write(self.app / 'aside/note.md', PASSAGE)
+        self.assert_goes('git add -A && git commit -m Public')
+        self.assert_stopped(WORDS, 'git add -f aside && git commit -m Public', 'git add --force aside; git commit -m Public', 'git stage --force aside/note.md && git commit -m Public')
+
+    def test_a_repository_that_the_call_makes(self) -> None:
+        new = self.home / 'new'
+        self.write(new / 'notes.md', 'My own notes.\n')
+        self.write(new / 'ignored.log', PASSAGE)
+        self.write(new / '.gitignore', '*.log\n')
+        ways = ('git init -q && git add . && git commit -m Public', 'git init && git add -A && git commit -qm Public && gh repo create x --public --source . --push', 'git init; git add notes.md; git commit -m Public')
+        self.assert_goes(*ways, cwd=new)
+        self.assert_goes('cd new && git init && git add -A && git commit -m Public', cwd=self.home)
+        self.write(new / 'notes.md', PASSAGE)
+        self.assert_stopped(f'{WORDS} note.md, which is private, in notes.md', *ways, cwd=new)
+        self.assert_stopped(WORDS, 'cd new && git init && git add -A && git commit -m Public', cwd=self.home)
+        self.assertEqual(sorted(path.name for path in new.iterdir()), ['.gitignore', 'ignored.log', 'notes.md'])
+        # Where there is no repository, Git makes no commit.
+        self.assert_goes('git add . && git commit -m Public', cwd=new)
+
+
+class EverydayTests(CommitTests):
+    MESSAGE = "\"$(cat <<'EOF'\ndocs: notes\n\nIt's (two) \\\"lines\\\" for $5: run `make`.\n\nSigned-off-by: A <a@example.invalid>\nEOF\n)\""
+
+    def commands(self) -> list[str]:
+        return [f'git commit -m {self.MESSAGE}', f'git add -A && git commit -m {self.MESSAGE} && git push -u origin HEAD 2>&1 | tail -3', f"cd {self.app} && git add -A && git commit -m 'docs: notes' && git push",
+                f"cd {self.app}\ngit commit -am 'docs: notes'", "git commit \\\n  -m 'docs: notes' \\\n  -m 'Two lines.'", "git commit -F - <<'EOF'\ndocs: notes\n\nIt's done.\nEOF",
+                "git add folder/inner.md tracked.md && git status --short && git commit -q -m \"docs: notes\"; git log --oneline -1", "git -c user.name='A B' -c user.email=a@example.invalid commit -m Public",
+                'set -e\nsource venv/bin/activate && git commit -m Public', 'if ! git diff --cached --quiet; then git commit -m Public; fi', '(cd folder && make) && git commit -m Public', 'if make; then git commit -m Public; fi; cd folder; ls',
+                "for name in one two; do echo \"$name\"; done; git commit -m Public", 'git add src/alias.ts && git commit -m Public', 'git add docs/git-commit.md && git commit -m Public',
+                "cat > README.md <<'EOF'\nRun `git commit`, then `git push`.\nEOF\ngit add README.md && git commit -m Public", "git commit -m '~5% faster'", "git add \"docs/My Notes\"/*.md && git commit -m Public",
+                'git add app/\\(auth\\)/[id]/page.tsx && git commit -m Public', 'EDITOR=true git commit --amend', 'export EDITOR="true"; git commit --amend --no-edit', "export GIT_AUTHOR_NAME='A B'; git commit -m Public",
+                'exec 2>&1; git commit -m Public', "echo 'docs: notes' | git commit -F -", "(echo 'docs: notes'; echo; cat folder/inner.md) | git commit -F -", 'git commit -F - < folder/inner.md', "git commit -F - <<< 'docs: notes'",
+                'git --no-pager \\\n  commit -m Public', 'true && git \\\n commit -m Public', '/usr/bin/git --no-pager commit -m Public']
+
+    def test_they_pass_and_are_checked(self) -> None:
+        self.stage('tracked.md', 'My own notes, with one more line.\n')
+        self.assert_goes(*self.commands())
+        self.stage('tracked.md')
+        self.assert_stopped(WORDS, *self.commands())
+
+    def test_a_call_that_only_mentions_a_commit_passes(self) -> None:
+        self.stage('tracked.md')
+        self.assert_goes(
+            'echo git push', "echo 'Run git commit, then git push.' | tee plan.txt", "grep -rn 'git commit' folder | sort | head -5", "rg 'git (commit|push)' folder", "git log --oneline -20 | grep -i push | sed -n '1,5p'",
+            "gh pr create --title Notes --body 'Run git push after git commit.'", "gh run list --workflow 'git push checks' | head", "mkdir -p plans && cat > plans/next.md <<'EOF'\n1. git commit -m x\n2. git push $REMOTE\nEOF",
+            '# git commit comes later\nmake test', "git config --get user.name && echo 'ready for git commit'", 'git status # before git push', 'git grep -n push | head', "make; grep -rn 'git push' folder 2>/dev/null",
+            "if make; then echo 'then git push'; fi", "cd folder && echo 'then git push' > plan.txt", 'git clone git@example.invalid:notes/push-service.git', 'git -C ~/git/push-service status', 'python3 ~/git/push-service/run.py',
+            'npm run git:push', 'ln -s ../../hooks/pre-push .git/hooks/pre-push', 'pip install git+ssh://git@example.invalid/notes/commit-tools.git', 'git status', 'ffmpeg -i clip.mov clip.mp4')
+
+
+if __name__ == '__main__':
+    unittest.main()

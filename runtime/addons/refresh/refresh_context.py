@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import posixpath
@@ -10,6 +11,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -19,8 +21,11 @@ from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from context_store import RefreshPermissions as Permissions, RefreshSettings, atomic_text, clean, digest, linked_path, load_settings, lock, read_text, save_model
-from refresh_health import SOURCE_NAMES, STAGE_MESSAGES, Outcome, Reason, RefreshState, SourceHealth, SourceName, StageIssue
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from addons.refresh.refresh_health import STAGE_MESSAGES, Outcome, Reason, SourceName, StageIssue
+from addons.refresh.refresh_settings import SOURCES, RefreshSettings
+from context_store import Problem, Settings, atomic_text, installed_home, lock
+from credentials import redact
 
 ROOT_FILES = ("brief.md", "people.md", "decisions.md", "inbox.md", "sources.md")
 FOLDERS = ("projects", "customers", "meetings", "source-updates")
@@ -39,6 +44,32 @@ NAME = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.md$")
 DATED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 INBOX_MARKER = re.compile(r"(?m)^<!-- agent-context-refresh:[a-f0-9]{64} -->\n?")
 SOURCE_STAMP = re.compile(r"^> Source coverage through [0-9TZ:-]+ \(checked [0-9TZ:-]+\)\.\n\n")
+
+
+class SourceHealth(BaseModel):
+    status: Outcome = "unknown"
+    last_success: float = Field(default=0, ge=0, le=253402300799)
+    through: float = Field(default=0, ge=0, le=253402300799)
+    since: float = Field(default=0, ge=0, le=253402300799)
+
+
+class RefreshState(BaseModel):
+    run_id: str
+    status: Literal["succeeded", "partial", "failed"]
+    completed: float
+    started: float = 0
+    since: float
+    mode: str
+    detail: str = ""  # Older receipts may contain detail. Never copy this to a session.
+    reason: Reason = "unknown"
+    issue: StageIssue | None = None
+    sources: dict[SourceName, SourceHealth] = Field(default_factory=dict)
+
+
+class Permissions(BaseModel):
+    allow: list[str]
+    deny: list[str]
+    defaultMode: str = "dontAsk"
 
 
 class Document(BaseModel):
@@ -126,10 +157,24 @@ class GithubSnapshot(BaseModel):
     other_open: list[JsonValue]
 
 
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def linked_path(path: Path) -> bool:
+    """Whether a symlink stands anywhere in a path, other than the ones of macOS itself."""
+    aliases = {Path("/tmp"): Path("/private/tmp"), Path("/var"): Path("/private/var"), Path("/etc"): Path("/private/etc")}
+    return any(part.is_symlink() and aliases.get(part) != part.resolve() for part in (path, *path.parents))
+
+
+def save_model(path: Path, value: BaseModel) -> None:
+    atomic_text(path, value.model_dump_json(indent=2) + "\n")
+
+
 def allowed_document(relative: str) -> bool:
     parts = Path(relative).parts
     if parts and parts[0] == "source-updates":
-        return len(parts) == 2 and parts[1] in {name + ".md" for name in SOURCE_NAMES}
+        return len(parts) == 2 and parts[1] in {name + ".md" for name in SOURCES}
     return relative in ROOT_FILES or (len(parts) == 2 and parts[0] in FOLDERS and bool(NAME.fullmatch(parts[1])))
 
 
@@ -232,7 +277,7 @@ def line_limit(path: str) -> int:
 
 def unsafe(text: str) -> bool:
     """Whether a text holds what reads as a credential, or as a file for Claude Code to import."""
-    return clean(text, 100_001) != text or bool(re.search(r"(?:^|\s)@[/~.]", text)) or "\x00" in text
+    return redact(text) != text or bool(re.search(r"(?:^|\s)@[/~.]", text)) or "\x00" in text
 
 
 def dead_links(value: Snapshot, context_root: Path | None) -> set[tuple[str, str]]:
@@ -409,7 +454,7 @@ def recover(root: Path) -> bool:
     transaction = Transaction.model_validate_json(path.read_text())
     published = root / "local/refresh/published.json"
     if transaction.commits_coverage and published.exists():
-        commit = RefreshState.model_validate_json(read_text(published, 16384))
+        commit = RefreshState.model_validate_json(published.read_text())
         if commit.run_id == transaction.run_id:
             path.unlink()
             return True
@@ -561,7 +606,7 @@ def connections(tools_root: Path, config: RefreshSettings) -> Connections:
     path = tools_root / "settings.json"
     permissions = PermissionSettings(permissions=Permissions(allow=[], deny=[]))
     if config.permissions is not None:
-        permissions = PermissionSettings(permissions=config.permissions.model_copy(deep=True))
+        permissions = PermissionSettings.model_validate({"permissions": config.permissions}).model_copy(deep=True)
     elif path.exists():
         permissions = PermissionSettings.model_validate_json(path.read_text())
     wanted = config.servers()
@@ -589,7 +634,6 @@ def run_agent(stage: Path, tools_root: Path, prompt: str, budget: float, timeout
         env = dict(os.environ)
         for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"):
             env.pop(key, None)
-        env["AGENT_CONTEXT_REFRESH"] = "1"
         env["AGENT_CONTEXT_WORKER"] = "1"
         executable = shutil.which("claude")
         if executable is None:
@@ -636,7 +680,7 @@ def prune_logs(tools_root: Path) -> None:
 
 def prior_receipt(root: Path, name: str) -> RefreshState | None:
     path = root / "local/refresh" / name
-    return RefreshState.model_validate_json(read_text(path, 16384)) if path.exists() else None
+    return RefreshState.model_validate_json(path.read_text()) if path.exists() else None
 
 
 def source_windows(config: RefreshSettings, now: float, previous: RefreshState | None,
@@ -644,7 +688,7 @@ def source_windows(config: RefreshSettings, now: float, previous: RefreshState |
     sources = {}
     windows = {}
     limit = config.max_window_days * 86400
-    for name in sorted(SOURCE_NAMES):
+    for name in sorted(SOURCES):
         old = previous.sources.get(name) if previous else None
         if old is None:
             old = SourceHealth(through=legacy, last_success=previous.completed if previous and legacy else 0)
@@ -915,21 +959,22 @@ def main() -> int:
     started = time.time()
     root = None
     try:
-        settings = load_settings(args.settings)
-        if not args.validate_stage and not settings.refresh.enabled:
+        settings = Settings(args.settings)
+        config = RefreshSettings(**settings.raw.get("refresh") or {})
+        if not args.validate_stage and not config.enabled:
             print("Context refresh is disabled; configure sources before enabling it.")
             return 0
-        target = settings.refresh.project
-        if target is None or settings.project(target) is None:
-            raise ValueError("Configure a registered refresh project before refreshing or validating a digest.")
-        root = settings.project_root(target)
+        project = settings.project(config.project)
+        if project is None:
+            raise Problem("Set refresh.project to a registered project first.")
+        root = project.notes.resolve()
         if args.validate_stage:
-            validate_stage(args.validate_stage, snapshot(root), args.run_id, root, config=settings.refresh)
+            validate_stage(args.validate_stage, snapshot(root), args.run_id, root, config=config)
         else:
-            tools_root = settings.refresh.resource_root
-            if tools_root is None or not tools_root.is_dir() or linked_path(tools_root):
-                raise ValueError("Configure a real refresh resource directory before enabling refresh.")
-            refresh(root, tools_root, args.bootstrap, config=settings.refresh)
+            tools_root = config.folder(installed_home()).resolve()
+            if not tools_root.is_dir():
+                raise Problem(f"The refresh folder {tools_root} is not there. Run glow-up config set refresh.enabled true to make it.")
+            refresh(root, tools_root, args.bootstrap, config=config)
     except BlockingIOError:
         print("Context refresh skipped: another refresh is active.")
         return 0
@@ -945,7 +990,8 @@ def main() -> int:
                                    reason="setup", sources=latest.sources if latest else {}))
             except (OSError, ValueError):
                 pass
-        print("Refresh could not complete. Check the registered project, refresh resources, source settings, and project status.")
+        # Another error can quote what the run read.
+        print("Refresh could not complete. " + (str(error) if isinstance(error, Problem) else "Check glow-up status for the refresh project."))
         return 1
     return 0
 

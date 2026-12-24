@@ -5,9 +5,9 @@ import contextlib
 import datetime as dt
 import io
 import json
-import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,16 +15,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from context_store import Project, RefreshSettings, Settings, Store, atomic_text, digest, lock, save_model
-from disclosure import build_index
-from refresh_context import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from addons.refresh.refresh_context import (
     FOLDERS, ROOT_FILES, AgentFailure, AgentResult, Document, GithubSnapshot, Permissions, PermissionSettings,
-    RefreshState, Snapshot, SourceManifest, SourceStatus, Transaction,
-    allowed_document, apply_snapshot, connections, github_history, github_snapshot, local_references,
-    faults, main, merge_inbox, publish, recover, refresh, retain_meetings, run_agent, staged_digest,
+    RefreshState, Snapshot, SourceHealth, SourceManifest, SourceStatus, Transaction,
+    allowed_document, apply_snapshot, connections, digest, github_history, github_snapshot, local_references,
+    faults, main, publish, recover, refresh, retain_meetings, run_agent, save_model, staged_digest,
     settings_for_stage, snapshot, validate_stage,
 )
-from refresh_health import SourceHealth, summarize
+from addons.refresh.refresh_health import receipts, summarize
+from addons.refresh.refresh_settings import RefreshSettings
+from context_store import Settings, Store, atomic_text, lock
+from passages import Passages
+from session_text import parts
 
 
 class RefreshTests(unittest.TestCase):
@@ -37,7 +40,7 @@ class RefreshTests(unittest.TestCase):
         self.tools = self.base / "tools"
         self.tools.mkdir()
         fake_home = self.base / "client"
-        self.enterContext(patch("refresh_context.Path.home", return_value=fake_home))
+        self.enterContext(patch("addons.refresh.refresh_context.Path.home", return_value=fake_home))
         servers = ["slack", "linear-server", "notion", "granola"]
         atomic_text(fake_home / ".claude.json", json.dumps({"mcpServers": {s: {} for s in servers}}))
         save_model(self.tools / "settings.json", PermissionSettings(permissions=Permissions(
@@ -56,6 +59,17 @@ class RefreshTests(unittest.TestCase):
             for name in ("slack", "linear", "notion", "granola", "github")
         ])
         save_model(self.stage / "source-status.json", self.manifest)
+
+    def settings(self, root: Path, checkout: Path | None = None, entry: dict[str, str] | None = None, **refresh: object) -> Settings:
+        """A settings file with the project `example`, unless it gets neither a checkout nor an entry, and with these refresh settings."""
+        projects = [{"slug": "example", **({"roots": [str(checkout)]} if checkout else {}), **(entry or {})}] if checkout or entry else []
+        path = self.base / "settings.json"
+        atomic_text(path, json.dumps({"context_root": str(root), "projects": projects, "refresh": refresh}))
+        return Settings(path)
+
+    def session(self, settings: Settings, folder: Path) -> str:
+        """What a session that starts in a folder is told."""
+        return "\n".join(parts(settings, Store(settings), folder, "glow-up"))
 
     def updated(self) -> Snapshot:
         return Snapshot(documents=[item.model_copy(update={"text": item.text.replace("Old brief", "New brief").replace("Original note", "Processed note")})
@@ -102,14 +116,14 @@ class RefreshTests(unittest.TestCase):
                 raise OSError("interrupted")
             apply_snapshot(root, value, managed)
 
-        with patch("refresh_context.apply_snapshot", side_effect=interrupted):
+        with patch("addons.refresh.refresh_context.apply_snapshot", side_effect=interrupted):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 publish(self.root, self.before, self.updated(), "test")
         self.assertEqual(snapshot(self.root), self.before)
         self.assertFalse((self.root / "local/refresh/pending.json").exists())
 
     def test_failed_rollback_retains_journal_for_later_recovery(self) -> None:
-        with patch("refresh_context.apply_snapshot", side_effect=OSError("disk unavailable")):
+        with patch("addons.refresh.refresh_context.apply_snapshot", side_effect=OSError("disk unavailable")):
             with self.assertRaises(OSError):
                 publish(self.root, self.before, self.updated(), "test")
         self.assertTrue((self.root / "local/refresh/pending.json").exists())
@@ -146,7 +160,7 @@ class RefreshTests(unittest.TestCase):
         save_model(self.root / "local/refresh/pending.json", transaction)
         # Stopped halfway, the publication wrote its files and took none out.
         apply_snapshot(self.root, transaction.after, set())
-        with patch("refresh_context.MAX_BYTES", 1800):
+        with patch("addons.refresh.refresh_context.MAX_BYTES", 1800):
             self.assertTrue(recover(self.root))
             self.assertEqual(snapshot(self.root), self.before)
 
@@ -232,7 +246,7 @@ class RefreshTests(unittest.TestCase):
         def gh(args, **kwargs):
             rows = opened if "open" in args else []
             return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
-        with patch("refresh_context.command", side_effect=gh) as command:
+        with patch("addons.refresh.refresh_context.command", side_effect=gh) as command:
             result = github_snapshot(1000, "example/project", "reader", until=2000, inventory_limit=120)
             self.assertEqual(len(result.mine), 120)
             self.assertEqual(len(result.review_requested), 120)
@@ -242,11 +256,11 @@ class RefreshTests(unittest.TestCase):
 
     def test_history_splits_full_search_and_deduplicates(self) -> None:
         pages = [[{"number": i} for i in range(1000)], [{"number": 1}], [{"number": 1}, {"number": 2}]]
-        with patch("refresh_context.github_rows", side_effect=pages) as rows:
+        with patch("addons.refresh.refresh_context.github_rows", side_effect=pages) as rows:
             self.assertEqual(github_history("example/repo", "reader", 20, 29, merged=True), [{"number": 1}, {"number": 2}])
             self.assertIn("merged:1970-01-01T00:00:20Z..1970-01-01T00:00:24Z", rows.call_args_list[1].args[0])
             self.assertIn("merged:1970-01-01T00:00:25Z..1970-01-01T00:00:29Z", rows.call_args_list[2].args[0])
-        with patch("refresh_context.github_rows", return_value=pages[0]):
+        with patch("addons.refresh.refresh_context.github_rows", return_value=pages[0]):
             with self.assertRaisesRegex(ValueError, "collection budget"):
                 github_history("example/repo", "reader", 20, 20, merged=False)
 
@@ -257,7 +271,7 @@ class RefreshTests(unittest.TestCase):
         save_model(self.root / "local/refresh/success.json", previous)
         atomic_text(self.tools / "prompt.md", "Refresh these files.")
         github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
-        with patch("refresh_context.github_snapshot", return_value=github), patch("refresh_context.run_agent", side_effect=ValueError("provider unavailable")) as agent:
+        with patch("addons.refresh.refresh_context.github_snapshot", return_value=github), patch("addons.refresh.refresh_context.run_agent", side_effect=ValueError("provider unavailable")) as agent:
             with self.assertRaisesRegex(ValueError, "provider unavailable"):
                 refresh(self.root, self.tools, False)
         latest = RefreshState.model_validate_json((self.root / "local/refresh/latest.json").read_text())
@@ -293,9 +307,8 @@ class RefreshTests(unittest.TestCase):
     def test_validation_failure_reaches_briefing_alongside_missing_connector(self) -> None:
         checkout = self.base / "checkout"
         checkout.mkdir()
-        store = Store(Settings(context_root=self.base / "store", projects=[Project(slug="sample", roots=[checkout])],
-                               refresh=RefreshSettings(enabled=True, project="sample")))
-        root = store.settings.project_root("sample")
+        settings = self.settings(self.base / "store", checkout, enabled=True, project="example")
+        root = settings.project("example").notes
         atomic_text(self.tools / "prompt.md", "Keep a concise digest.")
         config = RefreshSettings(sources={"notion": {"mcp_server": "missing"}})
         def invalid(stage, tools, prompt, *args, **kwargs):
@@ -303,14 +316,16 @@ class RefreshTests(unittest.TestCase):
             atomic_text(stage / "source-status.json", '{"private_field":"synthetic diagnostic"}')
             return AgentResult(subtype="success", is_error=False)
         github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
-        with patch("refresh_context.github_snapshot", return_value=github), patch("refresh_context.run_agent", side_effect=invalid):
+        with patch("addons.refresh.refresh_context.github_snapshot", return_value=github), patch("addons.refresh.refresh_context.run_agent", side_effect=invalid):
             with self.assertRaisesRegex(ValueError, "manifest is malformed"):
                 refresh(root, self.tools, False, config=config)
-        health = store.status(checkout).refresh
-        self.assertEqual(health.issue, "manifest-format")
-        self.assertIn("notion unavailable", health.warning)
-        self.assertIn("manifest is malformed", health.warning)
-        self.assertNotIn("private_field", health.model_dump_json())
+        latest, _ = receipts(root / "local/refresh")
+        self.assertEqual(latest["issue"], "manifest-format")
+        self.assertNotIn("private_field", json.dumps(latest))
+        told = self.session(settings, checkout)
+        self.assertIn("notion unavailable", told)
+        self.assertIn("manifest is malformed", told)
+        self.assertNotIn("private_field", told)
 
     def test_agent_failure_payloads_never_count_as_success(self) -> None:
         fake_home = self.base / "home"
@@ -325,10 +340,10 @@ class RefreshTests(unittest.TestCase):
 
             with (
                 self.subTest(rc=rc, subtype=subtype, error=error),
-                patch("refresh_context.Path.home", return_value=fake_home),
-                patch("refresh_context.shutil.which", return_value="/fake/bin/claude"),
-                patch("refresh_context.agents", return_value="{}"),
-                patch("refresh_context.subprocess.Popen", side_effect=launch),
+                patch("addons.refresh.refresh_context.Path.home", return_value=fake_home),
+                patch("addons.refresh.refresh_context.shutil.which", return_value="/fake/bin/claude"),
+                patch("addons.refresh.refresh_context.agents", return_value="{}"),
+                patch("addons.refresh.refresh_context.subprocess.Popen", side_effect=launch),
             ):
                 with self.assertRaisesRegex(ValueError, "Refresh agent failed") as raised:
                     run_agent(self.stage, self.tools, "prompt", 10, 30, stdout, stderr)
@@ -337,16 +352,16 @@ class RefreshTests(unittest.TestCase):
     def test_shared_read_lock_blocks_partial_digest_and_pending_recovery_hides_it(self) -> None:
         checkout = self.base / "checkout"
         checkout.mkdir()
-        store = Store(Settings(context_root=self.root, projects=[Project(slug="example", roots=[checkout])]))
-        project = store.root / "workspaces/example"
-        atomic_text(store.local / "personal.md", "Keep answers concise.")
+        settings = self.settings(self.root, checkout, enabled=True, project="example")
+        project = settings.project("example").notes
+        atomic_text(self.root / "local/personal.md", "Keep answers concise.")
         atomic_text(project / "context.md", "Example project kernel.")
         atomic_text(project / "brief.md", "INCOMPLETE PUBLISHED DIGEST")
         entered = threading.Event()
 
         def read() -> str:
             entered.set()
-            return store.load(checkout, "example").text
+            return self.session(settings, checkout)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             with lock(project / "local/publish.lock"):
@@ -361,9 +376,8 @@ class RefreshTests(unittest.TestCase):
         self.assertIn("interrupted", packet.lower())
 
     def test_disabled_refresh_needs_no_project(self) -> None:
-        settings = self.base / "settings.json"
-        save_model(settings, Settings(context_root=self.root))
-        with patch("sys.argv", ["refresh-context", "--settings", str(settings)]), patch("refresh_context.refresh") as run:
+        settings = self.settings(self.root)
+        with patch("sys.argv", ["refresh-context", "--settings", str(settings.path)]), patch("addons.refresh.refresh_context.refresh") as run:
             self.assertEqual(main(), 0)
         run.assert_not_called()
 
@@ -382,8 +396,8 @@ class RefreshTests(unittest.TestCase):
             save_model(stage / "source-status.json", SourceManifest(run_id=run_id, sources=[
                 SourceStatus(source="github", status="empty"), SourceStatus(source="notion", status=next(responses))]))
             return AgentResult(subtype="success", is_error=False)
-        with patch("refresh_context.time.time", return_value=now), patch("refresh_context.github_snapshot", return_value=github), \
-                patch("refresh_context.run_agent", side_effect=gather):
+        with patch("addons.refresh.refresh_context.time.time", return_value=now), patch("addons.refresh.refresh_context.github_snapshot", return_value=github), \
+                patch("addons.refresh.refresh_context.run_agent", side_effect=gather):
             for days_github, days_notion in ((7, 0), (14, 7), (21, 14), (21, 21)):
                 refresh(self.root, self.tools, False, config=config)
                 state = RefreshState.model_validate_json((self.root / "local/refresh/published.json").read_text())
@@ -411,9 +425,9 @@ class RefreshTests(unittest.TestCase):
                 atomic_text(stage / "decisions.md", repaired)
             return AgentResult(subtype="success", is_error=False, total_cost_usd=1)
         github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
-        for target, value in (("refresh_context.time.time", now), ("refresh_context.github_snapshot", github)):
+        for target, value in (("addons.refresh.refresh_context.time.time", now), ("addons.refresh.refresh_context.github_snapshot", github)):
             self.enterContext(patch(target, return_value=value))
-        self.enterContext(patch("refresh_context.run_agent", side_effect=agent))
+        self.enterContext(patch("addons.refresh.refresh_context.run_agent", side_effect=agent))
         return prompts, RefreshSettings(sources={name: {"enabled": False} for name in ("granola", "linear", "notion", "slack")})
 
     def test_oversize_digest_file_gets_one_trim_pass_and_publishes(self) -> None:
@@ -474,8 +488,8 @@ class RefreshTests(unittest.TestCase):
             return AgentResult(subtype="success", is_error=False)
 
         github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
-        with patch("refresh_context.time.time", return_value=now), patch("refresh_context.github_snapshot", return_value=github), \
-                patch("refresh_context.run_agent", side_effect=gather):
+        with patch("addons.refresh.refresh_context.time.time", return_value=now), patch("addons.refresh.refresh_context.github_snapshot", return_value=github), \
+                patch("addons.refresh.refresh_context.run_agent", side_effect=gather):
             refresh(self.root, self.tools, False, config=config)
         return RefreshState.model_validate_json(self.text("local/refresh/latest.json"))
 
@@ -487,10 +501,12 @@ class RefreshTests(unittest.TestCase):
         texts = {name: " ".join(f"note{place}word{number}" for number in range(30)) for place, name in enumerate(names)}
         for name, text in texts.items():
             atomic_text(self.root / name, text)
-        index = build_index(self.root)
+        index = Passages(self.settings(self.root))
+        self.addCleanup(index.connection.close)
+        self.assertTrue(index.update(time.monotonic() + 60))
         for name, text in texts.items():
             with self.subTest(name=name):
-                self.assertTrue(index.matches(text.encode()))
+                self.assertEqual(set(index.found(text).values()), {name})
 
     def test_a_source_that_is_not_read_leaves_the_digest_to_the_others(self) -> None:
         first, day = 1800000000, 86400
@@ -532,7 +548,7 @@ class RefreshTests(unittest.TestCase):
         for name in own:
             atomic_text(self.root / name, "The user's own notes.")
         # The digest may hold 12 files here, and each run adds three meetings to it.
-        with patch("refresh_context.MAX_FILES", 14):
+        with patch("addons.refresh.refresh_context.MAX_FILES", 14):
             for number in range(1, 11):
                 met = {f"meetings/{today - dt.timedelta(days=20 - number)}-{part}.md": "A meeting." for part in "abc"}
                 state = self.run_with({"github": "empty", "notion": "unavailable"}, met, now=first + number * hour, meeting_count=6)
@@ -577,8 +593,8 @@ class RefreshTests(unittest.TestCase):
         self.assertNotIn("Sources not up to date", self.prompts[0])
         self.assertFalse((self.root / "source-updates/notion.md").exists())
         success = RefreshState.model_validate_json(self.text("local/refresh/success.json"))
-        self.assertIn("notion unavailable", summarize(state, success, 1800000000, 26).warning)
-        self.assertIn("last full success", summarize(state, success, 1800000000 + 27 * 3600, 26).warning)
+        self.assertIn("notion unavailable", summarize(state.model_dump(), success.model_dump(), 1800000000, 26))
+        self.assertIn("last full success", summarize(state.model_dump(), success.model_dump(), 1800000000 + 27 * 3600, 26))
         self.run_with({"github": "empty", "slack": "empty"}, {"projects/plan.md": ""}, now=1800090000, not_set_up="notion")
         self.assertFalse((self.root / "projects/plan.md").exists())
 
@@ -631,9 +647,9 @@ class RefreshTests(unittest.TestCase):
     def test_the_model_gets_one_pass_to_mend_what_breaks_a_rule(self) -> None:
         self.run_with({"github": "empty"}, {f"projects/{number:02d}.md": "A project." for number in range(40)})
         first = {"people.md": "# People\nDana leads the launch.\nReads @/etc/hosts here\nLee joined.\n", "brief.md": "# Brief\n[The plan](projects/plan.md)\n", "projects/new.md": "New.",
-                 "source-updates/github.md": "Merged: Add bearer authentication to the export API", ".cache/discovered.md": "A source.\n" * 201}
+                 "source-updates/github.md": "Merged: Import the export API from @/lib/export", ".cache/discovered.md": "A source.\n" * 201}
         second = {"people.md": "# People\nReads the hosts file\n", "brief.md": "# Brief\nThe plan\n", "projects/new.md": "", "projects/00.md": "A project. New.",
-                  "source-updates/github.md": "Merged: Sign in to the export API with a token", ".cache/discovered.md": "A source.\n"}
+                  "source-updates/github.md": "Merged: Import the export API from its own folder", ".cache/discovered.md": "A source.\n"}
         state = self.run_with({"github": "ok"}, first, second, now=1800090000)
         self.assertEqual((state.status, len(self.prompts)), ("succeeded", 2))
         for told in ("people.md: line 3 reads as a credential or a file import", "brief.md: links to projects/plan.md, which is not there",
@@ -775,7 +791,7 @@ class RefreshTests(unittest.TestCase):
             atomic_text(self.root / name, text)
         met = [f"meetings/{today - dt.timedelta(days=9 * number)}.md" for number in range(9)]
         for limits, fit in (({"MAX_FILES": 55}, 5), ({"MAX_BYTES": 6200, "SPARE_BYTES": 1000}, 4)):
-            with self.subTest(limits=limits), patch.multiple("refresh_context", **limits):
+            with self.subTest(limits=limits), patch.multiple("addons.refresh.refresh_context", **limits):
                 size = "y" * (100 if "MAX_BYTES" in limits else 1)
                 state = self.run_with({"github": "empty"}, {name: size for name in met}, now=1800000000 + fit)
                 self.assertEqual((state.status, len(self.prompts)), ("succeeded", 1))
@@ -784,7 +800,7 @@ class RefreshTests(unittest.TestCase):
                 self.assertEqual(len(kept), fit)
         self.assertEqual({name: self.text(name) for name in own}, own)
         linked = {"brief.md": "\n".join(f"[Meeting]({name})" for name in met[:7]), **{name: "y" for name in met}}
-        with patch("refresh_context.MAX_FILES", 55), self.assertRaisesRegex(ValueError, "size limit"):
+        with patch("addons.refresh.refresh_context.MAX_FILES", 55), self.assertRaisesRegex(ValueError, "size limit"):
             self.run_with({"github": "empty"}, linked, now=1800000100)
         self.assertIn("\nmeetings: 7 files, where 5 is the most. Turn the links to the 2 oldest into plain text", self.prompts[1])
 
@@ -907,7 +923,7 @@ class RefreshTests(unittest.TestCase):
         self.run_with({"github": "empty", "notion": "empty"}, {"projects/large.md": "x" * 900})
         before = snapshot(self.root)
         swapped = {"projects/large.md": "", "projects/next.md": "y" * 900}
-        with patch("refresh_context.MAX_BYTES", 1800):
+        with patch("addons.refresh.refresh_context.MAX_BYTES", 1800):
             with contextlib.redirect_stdout(io.StringIO()) as printed, self.assertRaisesRegex(ValueError, "size limit"):
                 self.run_with({"github": "empty", "notion": "unavailable"}, swapped, now=1800090000)
             self.assertRegex(printed.getvalue(), r"exceeds a size limit\. .* Files: 7 with \d+ bytes in all\.")
@@ -915,9 +931,9 @@ class RefreshTests(unittest.TestCase):
             self.assertEqual(snapshot(self.root), before)
             self.assertEqual(self.run_with({"github": "empty", "notion": "empty"}, swapped, now=1800090000).status, "succeeded")
         # What the user added may take it to twice the most.
-        with patch("refresh_context.MAX_BYTES", 900):
+        with patch("addons.refresh.refresh_context.MAX_BYTES", 900):
             self.assertGreater(sum(len(item.text) for item in snapshot(self.root).documents), 900)
-        with patch("refresh_context.MAX_BYTES", 450), self.assertRaisesRegex(ValueError, "size limit"):
+        with patch("addons.refresh.refresh_context.MAX_BYTES", 450), self.assertRaisesRegex(ValueError, "size limit"):
             snapshot(self.root)
 
     def test_a_digest_over_the_most_makes_room_for_itself(self) -> None:
@@ -954,7 +970,7 @@ class RefreshTests(unittest.TestCase):
         success = RefreshState(run_id="first", status="succeeded", started=now - 90000, completed=now - 89000, since=0, mode="incremental")
         source = SourceHealth(status="unavailable", last_success=now - 90000, through=now - 90000)
         partial = RefreshState(run_id="second", status="partial", started=now - 60, completed=now, since=0, mode="incremental", sources={"linear": source})
-        warning = summarize(partial, success, now, 26).warning
+        warning = summarize(partial.model_dump(), success.model_dump(), now, 26)
         self.assertIn("linear unavailable", warning)
         self.assertIn("still offers the tools you allow", warning)
         self.assertIn(f"last complete refresh {dt.datetime.fromtimestamp(now - 89000, dt.timezone.utc).date()}", warning)
@@ -968,7 +984,7 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(result.servers, {"notion": "notes"})
         self.assertEqual(result.mcp.mcpServers, {"notes": {}})
         self.assertEqual(result.permissions.permissions.allow, ["mcp__notes__get"])
-        config.permissions = Permissions(allow=["mcp__notes__list"], deny=["Bash"])
+        config.permissions = {"allow": ["mcp__notes__list"], "deny": ["Bash"]}
         self.assertEqual(connections(self.tools, config).permissions.permissions.allow, ["mcp__notes__list"])
 
     def test_committed_receipt_finishes_crash_recovery_without_rolling_back_notes(self) -> None:
@@ -984,10 +1000,8 @@ class RefreshTests(unittest.TestCase):
     def test_expired_source_surfaces_in_next_project_session(self) -> None:
         checkout = self.base / "checkout"
         checkout.mkdir()
-        store = Store(Settings(context_root=self.base / "store", projects=[
-            Project(slug="example", roots=[checkout])],
-            refresh=RefreshSettings(enabled=True, project="example")))
-        root = store.settings.project_root("example")
+        settings = self.settings(self.base / "store", checkout, enabled=True, project="example")
+        root = settings.project("example").notes
         apply_snapshot(root, self.before, set())
         previous = RefreshState(run_id="last", status="succeeded", started=time.time()-5000,
                                 completed=time.time()-4500, since=0, mode="bootstrap")
@@ -1008,42 +1022,38 @@ class RefreshTests(unittest.TestCase):
             return AgentResult(subtype="success", is_error=False)
 
         github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
-        with patch("refresh_context.github_snapshot", return_value=github), patch("refresh_context.run_agent", side_effect=expired):
+        with patch("addons.refresh.refresh_context.github_snapshot", return_value=github), patch("addons.refresh.refresh_context.run_agent", side_effect=expired):
             refresh(root, self.tools, False)
         self.assertEqual((root / "brief.md").read_text(), "# Brief\nOld brief\nNew from the others.\n")
         self.assertIn("previous note", (root / "source-updates/notion.md").read_text())
-        self.assertIn("New dated public release", store.load(checkout).text)
+        self.assertIn("New dated public release", self.session(settings, checkout))
         self.assertIn("> Source coverage through", (root / "source-updates/github.md").read_text())
-        health = store.status(checkout).refresh
-        self.assertEqual(health.sources["notion"].status, "needs-sign-in")
-        self.assertGreater(health.sources["notion"].last_success, 0)
-        self.assertNotIn("private diagnostic", health.model_dump_json())
-        self.assertIn("sign in to the connector", store.load(checkout).text)
-        self.assertIsNone(store.status(self.base).refresh)
+        latest, _ = receipts(root / "local/refresh")
+        self.assertEqual(latest["sources"]["notion"]["status"], "needs-sign-in")
+        self.assertGreater(latest["sources"]["notion"]["last_success"], 0)
+        self.assertNotIn("private diagnostic", json.dumps(latest))
+        self.assertIn("sign in to the connector", self.session(settings, checkout))
+        self.assertNotIn("sign in to the connector", self.session(settings, self.base))
 
     def test_enabled_refresh_requires_registered_project(self) -> None:
         for target in (None, "unregistered"):
             with self.subTest(target=target):
-                settings = self.base / "settings.json"
-                save_model(settings, Settings(context_root=self.root, refresh=RefreshSettings(enabled=True, project=target)))
-                with patch("sys.argv", ["refresh-context", "--settings", str(settings)]), patch("refresh_context.refresh") as run:
+                settings = self.settings(self.root, enabled=True, project=target)
+                with patch("sys.argv", ["refresh-context", "--settings", str(settings.path)]), patch("addons.refresh.refresh_context.refresh") as run:
                     self.assertEqual(main(), 1)
                 run.assert_not_called()
 
     def test_refresh_publishes_into_the_project_context_dir(self) -> None:
-        settings = self.base / "settings.json"
-        save_model(settings, Settings(context_root=self.root, projects=[Project(slug="example", context_dir=self.root)],
-                                      refresh=RefreshSettings(enabled=True, project="example", resource_root=self.tools)))
-        with patch("sys.argv", ["refresh-context", "--settings", str(settings)]), patch("refresh_context.refresh") as run:
+        settings = self.settings(self.root, entry={"context_dir": str(self.root)}, enabled=True, project="example", resource_root=str(self.tools))
+        with patch("sys.argv", ["refresh-context", "--settings", str(settings.path)]), patch("addons.refresh.refresh_context.refresh") as run:
             self.assertEqual(main(), 0)
         self.assertEqual(run.call_args.args[0], self.root)
 
     def test_stage_validation_requires_registered_project_when_refresh_disabled(self) -> None:
         for target in (None, "unregistered"):
             with self.subTest(target=target):
-                settings = self.base / "settings.json"
-                save_model(settings, Settings(context_root=self.root, refresh=RefreshSettings(project=target)))
-                with patch("sys.argv", ["refresh-context", "--settings", str(settings), "--validate-stage", str(self.stage)]), patch("refresh_context.validate_stage") as validate:
+                settings = self.settings(self.root, project=target)
+                with patch("sys.argv", ["refresh-context", "--settings", str(settings.path), "--validate-stage", str(self.stage)]), patch("addons.refresh.refresh_context.validate_stage") as validate:
                     self.assertEqual(main(), 1)
                 validate.assert_not_called()
 

@@ -1,0 +1,185 @@
+#!/usr/bin/env -S uv run --quiet --no-project --python 3.14 python
+"""Install earlier releases in throwaway homes, use each one, and update it to this working tree the way its users do.
+
+usage: check-updates [tag...]    By default the first and the last release of each minor version.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+VERSION = re.search(r'^VERSION = "(.+)"$', (ROOT / 'runtime/agent_context.py').read_text(), re.MULTILINE)[1]
+# In a new home, uv would fetch Python and every package once more.
+UV_FOLDERS = {name: subprocess.run(['uv', *words, 'dir'], capture_output=True, text=True, check=True).stdout.strip()
+              for name, words in (('UV_CACHE_DIR', ['cache']), ('UV_PYTHON_INSTALL_DIR', ['python']))}
+OTHER = {'type': 'command', 'command': 'echo other', 'timeout': 5}
+MINE = '# Mine\n\nKeep this line.\n'
+NOTE = '# My app\n\nThe worker queue drains at midnight.\n'
+TYPED = 'Always deploy with make ship.'
+RULES = 20
+# Runs inside the earlier release, with its own code: more lines than it gave a session, one of each kind.
+FILL = f'''
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import context_store as old
+settings = old.Settings.model_validate_json(Path(sys.argv[2]).read_text())
+def entry(key, kind, scope, text, source='session:run-1'):
+    return old.Memory(key=key, kind=kind, scope=scope, text=text, evidence=text, source=source)
+lines = [entry(f'rule-{{n}}', 'preference', 'my-app' if n % 3 else 'personal', f'Standing rule number {{n}}.') for n in range({RULES})]
+lines += [entry('queue', 'decision', 'my-app', 'We decided to keep one worker queue.'), entry('flaky', 'lesson', 'my-app', 'The upload test is flaky.', sys.argv[2])]
+store = old.Store(settings)
+with store.connection() as connection:
+    connection.execute('BEGIN IMMEDIATE')
+    old.persist_memories(connection, lines, settings.max_memory)
+store.flush_outbox()
+'''
+
+
+def check(tag: str, base: Path) -> None:
+    home, clone, origin = base / 'home', base / 'clone', base / 'origin'
+    runtime, settings = home / '.local/share/agent-context', home / '.config/agent-context/settings.json'
+    app, notes = home / 'code/my-app', home / 'context/workspaces/my-app'
+    environment = {name: value for name, value in os.environ.items() if not name.startswith(('GIT_', 'CONDUCTOR_', 'AGENT_CONTEXT_', 'CLAUDE'))}
+    environment |= {'HOME': str(home), 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_SYSTEM': '/dev/null', **UV_FOLDERS}
+    environment |= {f'GIT_{role}_{field}': 'sam@example.invalid' for role in ('AUTHOR', 'COMMITTER') for field in ('NAME', 'EMAIL')}
+
+    def run(*words: object, cwd: Path = base, given: str = '') -> str:
+        done = subprocess.run([str(word) for word in words], cwd=cwd, env=environment, input=given, capture_output=True, text=True, check=False)
+        if done.returncode:
+            raise AssertionError(f'{tag}: {" ".join(map(str, words[:4]))} ended with {done.returncode}\n{done.stdout[-3000:]}{done.stderr[-3000:]}')
+        return done.stdout + done.stderr
+
+    def event(client: str, name: str, **more: str) -> dict:
+        given = json.dumps({'hook_event_name': name, 'session_id': 's1', 'cwd': str(app), 'prompt_id': 'p1', **more})
+        return json.loads(run(home / '.local/bin/agent-context', 'hook', '--client', client, cwd=app, given=given) or '{}')
+
+    def holds(found: bool, what: str) -> None:
+        if not found:
+            raise AssertionError(f'{tag}: {what}')
+
+    # The files a person has before Glow Up, and the earlier release beside them.
+    for path, text in {'.claude/settings.json': json.dumps({'model': 'opus', 'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [OTHER]}]}}), '.claude/CLAUDE.md': MINE,
+                       '.codex/config.toml': 'model = "mine"\n', '.agents/AGENTS.md': MINE}.items():
+        (home / path).parent.mkdir(parents=True, exist_ok=True)
+        (home / path).write_text(text)
+    run('git', 'clone', '-q', '--no-local', ROOT, origin)
+    run('git', 'checkout', '-q', '-B', 'main', tag, cwd=origin)
+    run('git', 'clone', '-q', origin, clone)
+    run(clone / 'install', '--home', home, '--no-activate')
+
+    # Another tool adds a hook after ours, and the person uses Glow Up for a while.
+    hooks = json.loads((home / '.codex/hooks.json').read_text())
+    hooks['hooks']['PreToolUse'].append({'matcher': 'shell', 'hooks': [OTHER]})
+    (home / '.codex/hooks.json').write_text(json.dumps(hooks))
+    run('git', 'init', '-q', app)
+    raw = json.loads(settings.read_text())
+    if tag == 'v0.1.0':
+        raw['projects'] = [{'slug': 'my-app', 'roots': [str(app)], 'common_dirs': [str(app / '.git')], 'advisers': False}]
+    else:
+        run(home / '.local/bin/glow-up', 'project', 'add', 'my-app', app)
+        raw = json.loads(settings.read_text())
+    refresh = {**raw.get('refresh', {}), 'enabled': True, 'project': 'my-app', 'github_repo': 'someone/thing', 'github_user': 'someone'}
+    settings.write_text(json.dumps({**raw, 'max_memory': 40, 'call_timeout': 600, 'refresh': refresh}))
+    notes.mkdir(parents=True, exist_ok=True)
+    (notes / 'context.md').write_text(NOTE)
+    (notes / 'inbox.md').write_text('# Inbox\n\n- A line of my own.\n')
+    (notes / 'local/refresh').mkdir(parents=True)
+    receipt = {'run_id': 'run-1', 'status': 'succeeded', 'started': time.time() - 60, 'completed': time.time(), 'since': 0, 'mode': 'incremental'}
+    (notes / 'local/refresh/success.json').write_text(json.dumps(receipt))
+    (home / '.context-refresh/prompt.md').write_text('Follow the release train.\n')
+    run(runtime / '.venv/bin/python', '-c', FILL, runtime, settings)
+    event('claude', 'UserPromptSubmit', prompt=f'{TYPED} Now fix the login page.')
+
+    # This working tree becomes the next commit of `main`.
+    for item in origin.iterdir():
+        if item.name != '.git':
+            shutil.rmtree(item) if item.is_dir() else item.unlink()
+    for name in subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-co', '--exclude-standard'], capture_output=True, text=True, check=True).stdout.splitlines():
+        if (ROOT / name).is_file():
+            (origin / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, origin / name)
+    run('git', 'add', '-A', cwd=origin)
+    run('git', 'commit', '-qm', 'Next release', cwd=origin)
+    if tag == 'v0.1.0':
+        run('git', 'pull', '-q', '--ff-only', cwd=clone)
+        said = run(clone / 'install', '--home', home)
+    else:
+        said = run(home / '.local/bin/glow-up', 'update')
+
+    glow_up = home / '.local/bin/glow-up'
+    holds(f'Glow Up is updated from {tag[1:]} to {VERSION}' in said and f'## {VERSION} (' in said, f'the update said {said}')
+    holds(run(glow_up, '--version').startswith(f'Glow Up {VERSION}'), 'the command has another version')
+    for client in ('claude', 'codex'):
+        told = [event(client, name, **more).get('hookSpecificOutput', {}).get('additionalContext', '')
+                for name, more in (('SessionStart', {'source': 'startup'}), ('UserPromptSubmit', {'prompt': 'Fix the login page.'}))]
+        text = '\n'.join(told)
+        lost = [line for line in (*(f'Standing rule number {number}.' for number in range(RULES)), 'We decided to keep one worker queue.', 'The upload test is flaky.',
+                                  'drains at midnight', 'A line of my own.') if line not in text]
+        holds(not lost, f'a session in {client} lacks {lost}')
+        holds(max(map(len, told)) < 10_000, f'{client} would cut a text of {max(map(len, told))} characters')
+    holds('Saved for my-app' in run(glow_up, 'remember', TYPED, cwd=app), 'a line typed before the update cannot be saved')
+    status = run(glow_up, 'status', cwd=app)
+    holds('To fix' not in status and 'Source refresh: last full success' in status, f'status says {status}')
+
+    # Codex skips a hook that changed or moved until the person approves it again.
+    after = json.loads((home / '.codex/hooks.json').read_text())['hooks']
+    holds(all(after[name] == hooks['hooks'][name] for name in ('SessionStart', 'UserPromptSubmit', 'PreToolUse')), 'a hook in Codex changed or moved')
+    claude = json.loads((home / '.claude/settings.json').read_text())
+    holds(claude['model'] == 'opus' and claude['hooks']['PreToolUse'][0]['hooks'] == [OTHER], 'the settings of Claude Code lost something')
+    holds((home / '.claude/CLAUDE.md').read_text() == MINE == (home / '.agents/AGENTS.md').read_text(), 'an instruction file is not as it was')
+    holds((notes / 'context.md').read_text() == NOTE, 'a note changed')
+    kept = json.loads(settings.read_text())
+    holds(kept.get('ask') == {'timeout': 600} and kept.get('refresh') == {name: refresh[name] for name in ('enabled', 'project', 'github_repo', 'github_user')}, f'the settings are {kept}')
+    job = home / '.context-refresh'
+    holds((job / 'prompt.md').read_text() == 'Follow the release train.\n' and f'{runtime}/addons/refresh/refresh_context.py' in (job / 'refresh.sh').read_text(), 'the refresh lost its files')
+    left = {str(path.relative_to(runtime)) for path in runtime.rglob('*.py') if '.venv' not in path.parts}
+    new = {str(path.relative_to(ROOT / 'runtime')) for path in (ROOT / 'runtime').rglob('*.py') if not path.name.startswith(('test_', 'install_'))}
+    holds(left == new, f'these modules should not be there or are missing: {sorted(left ^ new)}')
+    holds(not list(runtime.glob('.venv/lib/python*/site-packages/pydantic*')), 'a package of the earlier release is left')
+
+    holds('Already installed. Nothing changed.' in run(clone / 'install', '--home', home), 'a second install changes something')
+    run(glow_up, 'uninstall', '--apply')
+    there = [path for path in (*(home / '.claude').rglob('*'), *(home / '.codex').rglob('*'), *(home / '.agents').rglob('*')) if path.is_file()]
+    holds(not runtime.exists() and not any('agent-context' in path.read_text() for path in there), 'uninstall left something')
+    holds((home / 'context/local/state.sqlite3').is_file() and (notes / 'context.md').is_file(), 'uninstall took notes or saved lines')
+
+
+def problem(tag: str, base: Path) -> str:
+    try:
+        check(tag, base)
+    except AssertionError as error:
+        return str(error)
+    return ''
+
+
+def main() -> int:
+    tags = sys.argv[1:]
+    if not tags:
+        minors: dict[str, list[str]] = {}
+        for tag in subprocess.run(['git', '-C', str(ROOT), 'tag', '--sort=v:refname', '--list', 'v*'], capture_output=True, text=True, check=True).stdout.split():
+            if tag != f'v{VERSION}':
+                minors.setdefault(tag.rsplit('.', 1)[0], []).append(tag)
+        tags = list(dict.fromkeys(tag for found in minors.values() for tag in (found[0], found[-1])))
+    if not tags:
+        print('There are no release tags here. Fetch them with: git fetch --tags', file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix='glow-up-updates-') as folder, ThreadPoolExecutor(min(len(tags), os.cpu_count() or 1)) as pool:
+        bases = [Path(folder).resolve() / tag for tag in tags]
+        for base in bases:
+            base.mkdir()
+        problems = list(filter(None, pool.map(problem, tags, bases)))
+    print('\n'.join(problems) or f'Passed: updates from {", ".join(tags)} to {VERSION}.')
+    return 1 if problems else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

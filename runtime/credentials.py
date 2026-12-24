@@ -1,0 +1,38 @@
+"""What a credential looks like. The guard refuses to send one, and nothing that Glow Up keeps or loads holds one."""
+
+import json
+import os
+import re
+
+# Each run of blanks and each value is taken whole and never given back, so a long run is read once.
+PATTERNS = {
+    'an access token': re.compile(
+        r'\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|glpat-[A-Za-z0-9_-]{20,}'
+        r'|xox[abeprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{36}|AIza[A-Za-z0-9_-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16})\b'),
+    'a bearer token': re.compile(r'(?i)\bBearer\s+(?=[A-Za-z_.~+/=-]*+[0-9])[A-Za-z0-9_.~+/=-]{24,}+'),
+    'a URL with a password': re.compile(
+        r'(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s/:@]*+:[^\s/@${}<>]{6,}@[^\s\'"]++'),
+    'a private key': re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?'),
+    # A value with a letter and a digit in it. One with a dot in it is code that reads the value from somewhere else.
+    'a password or key': re.compile(
+        r'(?i)\b(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|client[_-]?secret|(?:aws[_-]?)?secret[_-]?(?:access[_-]?)?key|password|passwd)'
+        r'\s*+(?:["\']\s*+)?[:=]\s*+["\']?(?=[A-Za-z+/_=-]*+[0-9])(?=[0-9+/_=-]*+[A-Za-z])[A-Za-z0-9+/_=-]{16,}+(?=["\'\s,;)}]|$)'),
+}
+SECRET_NAME = re.compile(r'(?i)(?:key|token|password|secret|credential)(?:$|_)')
+REMOVED = '[REDACTED]'
+
+
+def found(text: str) -> dict[str, str]:
+    """Each credential in a text, with what kind it is."""
+    return {match.group(): kind for kind, pattern in PATTERNS.items() for match in pattern.finditer(text)}
+
+
+def redact(text: str) -> str:
+    """A text without its credentials, and without the ones this process holds in its environment."""
+    held = {part for name, value in os.environ.items() if SECRET_NAME.search(name)
+            for part in (value, *value.splitlines()) if len(part.strip()) >= 8}
+    for secret in sorted(held, key=len, reverse=True):
+        text = text.replace(secret, REMOVED).replace(json.dumps(secret)[1:-1], REMOVED)
+    for pattern in PATTERNS.values():
+        text = pattern.sub(REMOVED, text)
+    return text

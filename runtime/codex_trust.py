@@ -1,78 +1,80 @@
-"""Saved Codex trust for registered projects, so Codex starts work there without stopping to ask."""
-
-from __future__ import annotations
+"""What Glow Up writes in Codex's own settings: trust in registered projects, and hooks switched on."""
 
 import json
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel
-
-from context_store import Project, atomic_text, linked_path
+from context_store import Project, atomic_text
 
 
-class TrustEdit(BaseModel):
-    text: str
-    added: list[Path] = []
-    skipped: list[Path] = []
-
-    def notes(self, config: Path) -> list[str]:
-        saved = [f'Codex will not stop to ask about trust in {key} (saved in {config}).' for key in self.added]
-        manual = [f'Codex trust for {key} was not saved: add trust_level = "trusted" under [projects."{key}"] in {config}.'
-                  for key in self.skipped]
-        return saved + manual
-
-
-def trust_keys(projects: list[Project]) -> list[Path]:
+def trust_keys(projects: list[Project]) -> list[str]:
     # Codex looks a folder up by itself, then by its main checkout, which also covers worktrees and subfolders.
-    keys: list[Path] = []
-    for project in projects:
-        checkouts = [common.parent for common in project.common_dirs if common.name == '.git']
-        for key in (*project.roots, *checkouts):
-            if key not in keys:
-                keys.append(key)
-    return keys
+    return list(dict.fromkeys(str(key) for project in projects
+                              for key in (*project.roots, *(common.parent for common in project.common_dirs if common.name == '.git'))))
 
 
-def with_trust(text: str, keys: list[Path]) -> TrustEdit:
+def edited(text: str, table: tuple[str, ...], header: str, line: str, value: object, instead_of: str = '') -> str | None:
+    """A TOML text with one value set in a table. None unless it reads back as the old settings with that one change."""
+    def wanted(document: dict, path: tuple[str, ...]) -> dict:
+        name, *rest = path
+        if not rest:
+            return {**document, name: value}
+        inner = document.get(name, {})
+        return {**document, name: wanted(inner if isinstance(inner, dict) else {}, tuple(rest))}
+
+    try:
+        after = wanted(tomllib.loads(text), table)
+    except tomllib.TOMLDecodeError:
+        return None
+    text = text.replace(f'\n{instead_of}\n', '\n', 1) if instead_of else text
+    gap = ('' if not text or text.endswith('\n') else '\n') + ('\n' if text else '')
+    for candidate in (text.replace(f'{header}\n', f'{header}\n{line}\n', 1), f'{text}{gap}{header}\n{line}\n'):
+        try:
+            if tomllib.loads(candidate) == after:
+                return candidate
+        except tomllib.TOMLDecodeError:
+            continue
+    return None
+
+
+def with_trust(text: str, keys: list[str]) -> tuple[str, list[str], list[str]]:
     """Add `trusted` for each folder Codex holds no decision on. A saved decision is never changed."""
-    added: list[Path] = []
-    skipped: list[Path] = []
+    added: list[str] = []
+    skipped: list[str] = []
     for key in keys:
         try:
-            document = tomllib.loads(text)
+            projects = tomllib.loads(text).get('projects', {})
         except tomllib.TOMLDecodeError:
-            return TrustEdit(text=text, skipped=keys)
-        projects = document.get('projects', {})
-        entry = projects.get(str(key)) if isinstance(projects, dict) else None
+            return text, added, [other for other in keys if other not in added]
+        entry = projects.get(key) if isinstance(projects, dict) else None
         if isinstance(entry, dict) and 'trust_level' in entry:
             continue
-        header = f'[projects.{json.dumps(str(key), ensure_ascii=False)}]\n'
-        decision = 'trust_level = "trusted"\n'
-        if entry is None:
-            gap = ('' if not text or text.endswith('\n') else '\n') + ('\n' if text else '')
-            candidate = text + gap + header + decision
-        else:
-            candidate = text.replace(header, header + decision, 1)
-        wanted = {**document, 'projects': {**(projects if isinstance(projects, dict) else {}),
-                                           str(key): {**(entry if isinstance(entry, dict) else {}), 'trust_level': 'trusted'}}}
-        # An edit is kept only when the file reads back as the old settings plus this one decision.
-        try:
-            fits = tomllib.loads(candidate) == wanted
-        except tomllib.TOMLDecodeError:
-            fits = False
-        if fits:
-            text = candidate
+        new = edited(text, ('projects', key, 'trust_level'), f'[projects.{json.dumps(key, ensure_ascii=False)}]', 'trust_level = "trusted"', 'trusted')
+        if new:
+            text = new
             added.append(key)
         else:
             skipped.append(key)
-    return TrustEdit(text=text, added=added, skipped=skipped)
+    return text, added, skipped
 
 
-def save_trust(config: Path, projects: list[Project]) -> TrustEdit:
-    if linked_path(config):
-        raise ValueError('Refusing to edit Codex settings through a symlink.')
-    edit = with_trust(config.read_text() if config.exists() else '', trust_keys(projects))
-    if edit.added:
-        atomic_text(config, edit.text)
-    return edit
+def with_hooks_on(text: str) -> tuple[str, bool]:
+    """Codex runs hooks once this feature is on. The flag says whether it is."""
+    try:
+        features = tomllib.loads(text).get('features', {})
+    except tomllib.TOMLDecodeError:
+        return text, False
+    if isinstance(features, dict) and features.get('hooks') is True:
+        return text, True
+    new = edited(text, ('features', 'hooks'), '[features]', 'hooks = true', True, 'hooks = false' if 'hooks' in features else '')
+    return new or text, bool(new)
+
+
+def save_trust(config: Path, project: Project) -> list[str]:
+    """Trust a registered project in Codex, and say what came of it."""
+    text = config.read_text(encoding='utf-8') if config.exists() else ''
+    new, added, skipped = with_trust(text, trust_keys([project]))
+    if added:
+        atomic_text(config, new)
+    return [*(f'Codex will not stop to ask about trust in {key} (saved in {config}).' for key in added),
+            *(f'Codex trust for {key} was not saved: add trust_level = "trusted" under [projects."{key}"] in {config}.' for key in skipped)]

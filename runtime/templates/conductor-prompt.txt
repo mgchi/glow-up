@@ -1,1 +1,0 @@
-Use the context-workflow skill and follow the task receipt. Keep private context local and verify the result at each requested destination.

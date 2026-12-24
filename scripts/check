@@ -1,67 +1,54 @@
 #!/bin/sh
+# Installs into a temporary home, runs every test with that Python, installs again and uninstalls.
 set -eu
 umask 077
 
 check_source=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-check_directory=$(mktemp -d "${TMPDIR:-/tmp}/agent-context-check.XXXXXX")
+check_directory=$(mktemp -d "${TMPDIR:-/tmp}/glow-up-check.XXXXXX")
 trap 'rm -rf -- "$check_directory"' 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 check_home=$check_directory/home
-check_python=$check_home/.local/share/agent-context/.venv/bin/python
+check_runtime=$check_home/.local/share/agent-context
+check_python=$check_runtime/.venv/bin/python
+check_log=$check_directory/log
 
 # No test may lean on the Git settings of whoever runs it. A new computer has none, not even a name.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.useConfigOnly GIT_CONFIG_VALUE_0=true
 
-cd "$check_source"
-echo 'Checking installation in a temporary home...'
-if ! ./install --home "$check_home" --no-activate > "$check_directory/first-install.log"; then
-    cat "$check_directory/first-install.log"
-    exit 1
-fi
-
-echo 'Running unit tests...'
-for check_tests in runtime evals; do
-    "$check_python" scripts/unit-tests "$check_tests" "$check_directory/passed-$check_tests"
-    # A run that something ends early can leave with 0, so the file a whole run leaves is looked for too.
-    if [ ! -e "$check_directory/passed-$check_tests" ]; then
-        echo "The tests in $check_tests ended before the last of them had run."
+# Runs a command, and fails unless it succeeds and prints this.
+expect() {
+    check_wanted=$1
+    shift
+    if ! "$@" > "$check_log" 2>&1 || ! grep -Fq -- "$check_wanted" "$check_log"; then
+        cat "$check_log"
+        echo "Expected \"$check_wanted\" from: $*"
         exit 1
     fi
-done
+}
 
-echo 'Checking repeat installation...'
-if ! ./install --home "$check_home" --no-activate > "$check_directory/second-install.log"; then
-    cat "$check_directory/second-install.log"
-    exit 1
-fi
-"$check_python" - "$check_directory/second-install.log" <<'PY'
-import json
-import sys
-from pathlib import Path
+cd "$check_source"
+expect 'is installed. Restart your agent sessions' ./install --home "$check_home"
+"$check_python" scripts/unit-tests runtime evals
+expect 'Already installed. Nothing changed.' ./install --home "$check_home"
 
-receipt, _ = json.JSONDecoder().raw_decode(Path(sys.argv[1]).read_text(encoding='utf-8').lstrip())
-if receipt['changed_files']:
-    raise SystemExit('Repeat installation changed managed files: ' + ', '.join(receipt['changed_files']))
-if receipt['maintenance'] != 'installed; activation not requested':
-    raise SystemExit('Isolated installation unexpectedly activated maintenance')
-PY
+# What a Python that was upgraded or removed leaves behind.
+rm -- "$check_python"
+ln -s /gone/python3 "$check_python"
+expect 'Already installed. Nothing changed.' ./install --home "$check_home"
+expect 'This folder is no project.' "$check_home/.local/bin/glow-up" status --cwd "$check_home"
 
-echo 'Checking uninstall...'
-if ! "$check_home/.local/bin/glow-up" uninstall --apply > "$check_directory/uninstall.log" 2>&1; then
-    cat "$check_directory/uninstall.log"
-    exit 1
-fi
-for check_left in "$check_home/.local/share/agent-context" "$check_home/.local/bin/glow-up" "$check_home/.local/bin/agent-context"; do
+expect 'Glow Up is removed' "$check_home/.local/bin/glow-up" uninstall --apply
+for check_left in "$check_runtime" "$check_home/.local/bin/glow-up" "$check_home/.local/bin/agent-context"; do
     if [ -e "$check_left" ]; then
         echo "Uninstall left $check_left"
         exit 1
     fi
 done
-if grep -rq 'agent-context' "$check_home/.claude" "$check_home/.codex" "$check_home/.agents"; then
-    echo 'Uninstall left a hook, a skill or an instruction section behind.'
+if grep -rq 'agent-context' "$check_home/.claude" "$check_home/.codex"; then
+    echo 'Uninstall left a hook behind.'
     exit 1
 fi
-echo 'Passed: unit tests, isolated installation, zero changes on repeat installation, and uninstall.'
+echo 'Passed: install, tests, a second install, a broken Python repaired, and uninstall.'

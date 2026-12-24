@@ -17,6 +17,13 @@ body:
     validations:
       required: true
   - type: textarea
+    id: lasting
+    attributes:
+      label: Would a perfect model still need it?
+      description: Glow Up leaves out what a better model will do by itself. See docs/scope.md.
+    validations:
+      required: true
+  - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered

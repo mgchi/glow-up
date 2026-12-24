@@ -24,8 +24,13 @@ jobs:
         os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The update check installs earlier releases from their tags.
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
-      - name: Test isolated installation and runtime
+      - name: Install, test, install again and uninstall
         run: ./scripts/check
+      - name: Update from earlier releases
+        run: ./scripts/check-updates
