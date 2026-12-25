@@ -3,8 +3,11 @@
 `scripts/check-updates` does the same with the real earlier releases.
 """
 
+import contextlib
+import io
 import json
 import os
+import shutil
 import sqlite3
 import time
 import tomllib
@@ -15,12 +18,14 @@ from unittest.mock import patch
 
 import hooks
 import install_local
+from agent_context import VERSION
 from context_store import Problem, Settings, Store
-from install_local import END, START, install, new_settings, with_hooks, without_prompt, without_section
+from install_local import END, START, install, main, new_settings, with_hooks, without_prompt, without_section
 from test_support import Sandbox
 
 SECTION = f'{START}\nUse the context-workflow skill.\n{END}\n'
 OTHER = {'type': 'command', 'command': 'another-tool'}
+OLD_SKILL = 'Settings live at `/home/sam/.config/agent-context/settings.json`.\n'
 
 
 def tree(home: Path) -> dict[str, object]:
@@ -39,6 +44,10 @@ class InstallTests(Sandbox):
 
     def hooks_of(self, path: Path) -> dict:
         return json.loads(path.read_text())['hooks']
+
+    def earlier(self, version: str = '0.3.7') -> None:
+        self.write(self.runtime / 'agent_context.py', f'VERSION = "{version}"\n')
+        self.write(self.runtime / 'installation.json', json.dumps({'revision': '0' * 40, 'source': str(self.home / 'clone')}))
 
 
 class NewHomeTests(InstallTests):
@@ -63,6 +72,12 @@ class NewHomeTests(InstallTests):
         self.assertEqual(written, {'.local/bin/glow-up', '.local/bin/agent-context', '.claude/settings.json', '.codex/hooks.json', '.codex/config.toml', '.config/agent-context/settings.json',
                                    '.config/agent-context/install.lock', '.config/agent-context/guard-index.sqlite3', 'context/local/state.sqlite3'})
 
+    def test_it_names_the_command_as_the_shell_finds_it(self) -> None:
+        self.assertIn(f'{self.home}/.local/bin/glow-up status shows it.', install(self.home))
+        shutil.rmtree(self.runtime)
+        with patch.dict(os.environ, {'PATH': f'{self.home}/.local/bin:{os.environ["PATH"]}'}):
+            self.assertIn('start with. glow-up status shows it.', install(self.home))
+
     def test_the_runtime_holds_what_runs_and_says_where_it_came_from(self) -> None:
         install(self.home)
         for name in ('agent_context.py', 'hooks.py', 'addons/conductor/turn_handoff.py', 'addons/refresh/templates/refresh-prompt.md', 'addons/refresh/requirements.txt'):
@@ -76,6 +91,16 @@ class NewHomeTests(InstallTests):
         before = tree(self.home)
         self.assertEqual(install(self.home), 'Already installed. Nothing changed.')
         self.assertEqual(tree(self.home), before)
+
+    def test_a_first_installation_that_stopped_partway_says_what_to_do_next(self) -> None:
+        with patch('install_local.back_up', side_effect=OSError('No space left on device')), patch('sys.argv', ['install_local.py', '--home', str(self.home)]):
+            self.write(self.claude, '{}')
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(main(), 1)
+        self.assertRegex(said.getvalue(), r'did not finish\. No space left on device\nTo finish it, run ./install in /')
+        with patch('install_local.atomic_text', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            install(self.home)
+        self.assertIn(f'Glow Up {VERSION} is installed. Restart your agent sessions', install(self.home))
 
     def test_the_guard_answers_before_a_client_stops_waiting(self) -> None:
         install(self.home)
@@ -138,6 +163,39 @@ class OwnFilesTests(InstallTests):
         self.assertTrue(self.claude.is_symlink())
         self.assertEqual(set(json.loads(kept.read_text())), {'model', 'hooks'})
 
+    def test_a_command_of_another_tool_is_kept(self) -> None:
+        command, linked = (self.home / '.local/bin' / name for name in ('agent-context', 'glow-up'))
+        self.write(command, '#!/bin/sh\necho another tool\n')
+        other = self.write(self.home / 'tool/run', '#!/bin/sh\necho a linked tool\n')
+        linked.symlink_to(other)
+        backup = Path(install(self.home).rsplit(' ', 1)[1])
+        self.assertIn('another tool', (backup / '.local__bin__agent-context').read_text())
+        self.assertIn('a linked tool', other.read_text())
+        self.assertEqual((linked.is_symlink(), linked.read_text()), (False, command.read_text()))
+
+    def test_a_skill_of_the_users_own_stays(self) -> None:
+        skill = self.write(self.home / '.claude/skills/context-workflow/SKILL.md', 'How I work.')
+        install(self.home)
+        self.assertEqual(skill.read_text(), 'How I work.')
+
+    def test_hooks_that_are_off_in_codex_stay_off(self) -> None:
+        self.write(self.codex, '[features]\nhooks = false\n')
+        self.assertIn(f'Codex runs no hooks yet: set hooks = true under [features] in {self.codex}.', install(self.home))
+        self.assertEqual(self.codex.read_text(), '[features]\nhooks = false\n')
+
+    def test_empty_files_and_other_encodings_stop_nothing(self) -> None:
+        self.earlier()
+        for path in (self.claude, self.codex_hooks):
+            self.write(path, '\n')
+        rules = self.home / '.claude/CLAUDE.md'
+        for text, told in (('Café rules.\n', False), (f'Café rules.\n{SECTION}', True)):
+            with self.subTest(told=told):
+                rules.write_bytes(text.encode('latin-1'))
+                self.assertEqual(f'Take the old Glow Up section out of {rules} yourself' in install(self.home), told)
+                self.assertEqual(rules.read_bytes(), text.encode('latin-1'))
+                self.earlier()
+        self.assertEqual(set(self.hooks_of(self.claude)), {'SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Stop'})
+
     def test_a_file_that_cannot_be_read_stops_it_before_any_change(self) -> None:
         for path, text in ((self.claude, '{'), (self.codex_hooks, '[]'), (self.claude, '{"hooks": {"Stop": [3]}}'), (self.settings_path, '{"context_root": '), (self.settings_path, '{"context_root": "~"}')):
             with self.subTest(path=path.name, text=text):
@@ -172,15 +230,40 @@ class OwnFilesTests(InstallTests):
 
 
 class EarlierReleaseTests(InstallTests):
-    def earlier(self, version: str = '0.3.7') -> None:
-        self.write(self.runtime / 'agent_context.py', f'VERSION = "{version}"\n')
-
     def test_the_changelog_entry_is_shown_once(self) -> None:
         self.earlier()
         said = install(self.home)
         self.assertIn(f'Glow Up is updated from 0.3.7 to {install_local.VERSION}. Restart your agent sessions.\n\n## {install_local.VERSION} (', said)
         self.assertEqual(said.count('\n## '), 1)
         self.assertEqual(install(self.home), 'Already installed. Nothing changed.')
+
+    def test_an_update_that_stops_partway_is_carried_out_by_the_next(self) -> None:
+        self.earlier()
+        old, record = self.write(self.runtime / 'tool_privacy.py', 'x'), self.runtime / 'installation.json'
+        with patch('install_local.remove', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            install(self.home)
+        # `glow-up update` installs again unless this file names the newest commit.
+        self.assertEqual(json.loads(record.read_text())['revision'], '0' * 40)
+        self.assertIn(f'is updated from an earlier release to {VERSION}.', install(self.home))
+        self.assertEqual((old.exists(), json.loads(record.read_text())['version']), (False, VERSION))
+        self.assertEqual(install(self.home), 'Already installed. Nothing changed.')
+
+    def test_a_leftover_that_cannot_be_removed_is_named_and_stops_nothing(self) -> None:
+        self.earlier()
+        skill = self.write(self.home / '.claude/skills/context-workflow/SKILL.md', OLD_SKILL)
+        job = self.write(self.home / 'Library/LaunchAgents/local.agent-context-maintenance.plist', 'x')
+        skill.parent.chmod(0o500)
+        self.addCleanup(skill.parent.chmod, 0o700)
+        self.assertIn(f'{skill} could not be removed: Permission denied.', install(self.home))
+        self.assertEqual((skill.exists(), job.exists(), (self.runtime / 'installation.json').exists()), (True, False, True))
+
+    def test_skills_in_a_linked_folder_go_and_the_link_stays(self) -> None:
+        self.earlier()
+        skill = self.write(self.home / 'dotfiles/skills/context-workflow/SKILL.md', OLD_SKILL)
+        (self.home / '.claude').mkdir()
+        (self.home / '.claude/skills').symlink_to(self.home / 'dotfiles/skills')
+        self.assertIn('is updated from 0.3.7', install(self.home))
+        self.assertEqual((skill.exists(), (self.home / '.claude/skills').is_symlink()), (False, True))
 
     def test_files_that_left_the_runtime_are_removed(self) -> None:
         # https://github.com/mgchi/glow-up/issues/28
@@ -228,13 +311,15 @@ class EarlierReleaseTests(InstallTests):
     def test_the_skills_go_unless_the_user_changed_one(self) -> None:
         self.earlier()
         for name in ('context-workflow', 'project-context'):
-            self.write(self.home / f'.claude/skills/{name}/SKILL.md', 'My own version.')
+            self.write(self.home / f'.claude/skills/{name}/SKILL.md', f'{OLD_SKILL}My own line.')
             alias = self.home / f'.agents/skills/{name}'
             alias.parent.mkdir(parents=True, exist_ok=True)
             alias.symlink_to(f'../../.claude/skills/{name}')
         said = install(self.home)
         self.assertFalse((self.home / '.claude/skills/context-workflow').exists())
         self.assertFalse((self.home / '.agents/skills/context-workflow').is_symlink())
+        # Every update wrote this one anew. What the user put in it since is in the backup.
+        self.assertIn('My own line.', (Path(said.rsplit(' ', 1)[1]) / '.claude__skills__context-workflow__SKILL.md').read_text())
         self.assertIn(f'You changed {self.home}/.claude/skills/project-context/SKILL.md, so it stays.', said)
         self.assertTrue((self.home / '.agents/skills/project-context').exists())
 
@@ -285,6 +370,23 @@ class SettingsTests(InstallTests):
         self.assertEqual(new_settings({**old, 'call_timeout': 900, 'refresh': {'enabled': False}}, self.home)['ask'], {'timeout': 900, 'codex': {'model': 'earlier-model'}})
         self.assertNotIn('refresh', new_settings({**old, 'refresh': {'enabled': False}}, self.home))
 
+    def test_a_model_that_the_user_pinned_stays_and_a_default_of_the_first_release_does_not(self) -> None:
+        pinned = {'providers': [{'name': 'codex', 'model': 'gpt-6-astra', 'effort': 'toolkit-default'}], 'packet_chars': 8000}
+        self.assertEqual(new_settings(pinned, self.home)['ask'], {'codex': {'model': 'gpt-6-astra'}})
+        self.earlier('0.1.0')
+        self.configure(providers=[{'name': name, 'command': [name], 'model': model, 'effort': 'max'} for name, model in (('claude', 'claude-fable-5-1'), ('codex', 'gpt-6-astra'))])
+        install(self.home)
+        self.assertNotIn('ask', json.loads(self.settings_path.read_text()))
+
+    def test_a_refresh_setting_never_stops_an_update(self) -> None:
+        # 0.3 took half an hour. The other one was never a value it could have.
+        for value, told in ((0.5, False), ('often', True)):
+            with self.subTest(value=value):
+                self.earlier()
+                self.configure(refresh={'stale_after_hours': value})
+                self.assertEqual('refresh.stale_after_hours' in install(self.home), told)
+                self.assertEqual(json.loads(self.settings_path.read_text())['refresh'], {'stale_after_hours': value})
+
     def test_a_project_that_cannot_be_used_is_told_and_stops_nothing(self) -> None:
         self.configure({'slug': 'Bad Name', 'roots': ['/x']})
         self.assertIn('The project Bad Name', install(self.home))
@@ -292,14 +394,16 @@ class SettingsTests(InstallTests):
 
 class StoreTests(InstallTests):
     def old_store(self) -> Path:
-        """A store as 0.3 left it: a decision that ends, a fact that ends, one to review and one that has ended."""
+        """A store as 0.3 left it. It ended every decision half a year after it was saved, unless an earlier day was given."""
         store, now = Store(Settings(self.settings_path)), time.time()
-        for key in ('decision', 'fact', 'review', 'ended'):
+        rows = {'decision': ('decision', None, 0), 'freeze': ('decision', now + 100, 0), 'lesson': ('lesson', None, 0), 'review': ('preference', 0, now + 50),
+                'overdue': ('preference', 0, now - 50), 'ended': ('lesson', now - 100, 0)}
+        for key in rows:
             store.save('my-app', key, f'The {key}.', 'x', 'run-1')
-        rows = {'decision': ('decision', now + 100, 0), 'fact': ('fact', now + 100, 0), 'review': ('preference', 0, now + 50), 'ended': ('fact', now - 100, 0)}
         with sqlite3.connect(store.database) as connection:
             for key, (kind, expires, review) in rows.items():
                 payload = json.loads(connection.execute('SELECT payload FROM memory WHERE key=?', (key,)).fetchone()[0])
+                expires = payload['updated'] + 180 * 86400 if expires is None else expires
                 connection.execute('UPDATE memory SET expires=?, payload=? WHERE key=?', (expires, json.dumps({**payload, 'kind': kind, 'expires': expires, 'review_after': review}), key))
             connection.executescript('CREATE TABLE outbox (x); CREATE TABLE cooldown (x);')
         connection.close()
@@ -309,9 +413,9 @@ class StoreTests(InstallTests):
         database = self.old_store()
         said = install(self.home)
         lines = {line.key: line.expires for line in Store(Settings(self.settings_path)).lines()}
-        self.assertEqual(lines['decision'], 0)
-        self.assertEqual(set(lines), {'decision', 'fact', 'review'})
-        self.assertTrue(lines['review'] > 0 and lines['fact'] > 0)
+        # A line that was due for a review stays too, and one that was saved for some days still ends.
+        self.assertEqual({key for key, expires in lines.items() if not expires}, {'decision', 'review', 'overdue'})
+        self.assertEqual({key for key, expires in lines.items() if expires}, {'freeze', 'lesson'})
         with sqlite3.connect(database) as connection:
             self.assertEqual(connection.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('outbox', 'cooldown')").fetchone()[0], 0)
         connection.close()

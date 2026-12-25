@@ -24,7 +24,8 @@ def hook_command(home: Path, client: str) -> str:
 def read_object(path: Path) -> dict:
     """A client's settings. Nothing is guessed: a file that does not read as expected is left to its owner."""
     try:
-        document = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        text = path.read_text(encoding='utf-8') if path.exists() else ''
+        document = json.loads(text) if text.strip() else {}
     except (OSError, ValueError) as error:
         raise Problem(f'{path} cannot be read: {error}') from None
     hooks = document.get('hooks', {}) if isinstance(document, dict) else None
@@ -80,7 +81,7 @@ def back_up(home: Path, paths: list[Path]) -> Path:
 
 def starts(path: Path, script: Path) -> bool:
     """Whether a launcher is one the installer wrote for this script."""
-    return path.is_file() and not path.is_symlink() and str(script).encode() in path.read_bytes()[:8192]
+    return path.is_file() and not path.is_symlink() and shlex.quote(str(script)).encode() in path.read_bytes()[:8192]
 
 
 def remove(path: Path) -> None:

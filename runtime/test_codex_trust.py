@@ -75,15 +75,15 @@ class CodexTrustTests(unittest.TestCase):
         self.assertEqual(save_trust(self.config, project), [])
         self.assertEqual(self.config.stat().st_mtime_ns, written)
 
-    def test_hooks_are_switched_on_whatever_the_file_says_of_them(self) -> None:
-        for original in ('', 'model = "x"\n', '[features]\nother = true\n', '[features]\nhooks = false\nother = true\n', 'model = "x"\n\n[features]\n'):
+    def test_hooks_are_switched_on_unless_the_user_turned_them_off(self) -> None:
+        for original in ('', 'model = "x"\n', '[features]\nother = true\n', 'model = "x"\n\n[features]\n'):
             with self.subTest(original=original):
                 text, on = with_hooks_on(original)
                 self.assertTrue(on)
                 before, after = tomllib.loads(original), tomllib.loads(text)
                 self.assertEqual(after, {**before, 'features': {**before.get('features', {}), 'hooks': True}})
                 self.assertEqual(with_hooks_on(text), (text, True))
-        for original in ('features = { hooks = false }\n', 'no = = TOML\n'):
+        for original in ('[features]\nhooks = false\nother = true\n', 'features = { hooks = false }\n', 'no = = TOML\n'):
             self.assertEqual(with_hooks_on(original), (original, False))
 
 

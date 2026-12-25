@@ -13,7 +13,7 @@ def trust_keys(projects: list[Project]) -> list[str]:
                               for key in (*project.roots, *(common.parent for common in project.common_dirs if common.name == '.git'))))
 
 
-def edited(text: str, table: tuple[str, ...], header: str, line: str, value: object, instead_of: str = '') -> str | None:
+def edited(text: str, table: tuple[str, ...], header: str, line: str, value: object) -> str | None:
     """A TOML text with one value set in a table. None unless it reads back as the old settings with that one change."""
     def wanted(document: dict, path: tuple[str, ...]) -> dict:
         name, *rest = path
@@ -26,7 +26,6 @@ def edited(text: str, table: tuple[str, ...], header: str, line: str, value: obj
         after = wanted(tomllib.loads(text), table)
     except tomllib.TOMLDecodeError:
         return None
-    text = text.replace(f'\n{instead_of}\n', '\n', 1) if instead_of else text
     gap = ('' if not text or text.endswith('\n') else '\n') + ('\n' if text else '')
     for candidate in (text.replace(f'{header}\n', f'{header}\n{line}\n', 1), f'{text}{gap}{header}\n{line}\n'):
         try:
@@ -59,14 +58,14 @@ def with_trust(text: str, keys: list[str]) -> tuple[str, list[str], list[str]]:
 
 
 def with_hooks_on(text: str) -> tuple[str, bool]:
-    """Codex runs hooks once this feature is on. The flag says whether it is."""
+    """Codex runs hooks once this feature is on. The flag says whether it is. A user who turned it off is asked to turn it on."""
     try:
         features = tomllib.loads(text).get('features', {})
     except tomllib.TOMLDecodeError:
         return text, False
-    if isinstance(features, dict) and features.get('hooks') is True:
-        return text, True
-    new = edited(text, ('features', 'hooks'), '[features]', 'hooks = true', True, 'hooks = false' if 'hooks' in features else '')
+    if isinstance(features, dict) and 'hooks' in features:
+        return text, features['hooks'] is True
+    new = edited(text, ('features', 'hooks'), '[features]', 'hooks = true', True)
     return new or text, bool(new)
 
 

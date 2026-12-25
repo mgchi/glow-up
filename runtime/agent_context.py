@@ -9,7 +9,8 @@ VERSION = "0.4.0"
 def main() -> int:
     words = sys.argv[1:]
     settings = Path.home() / '.config/agent-context/settings.json'
-    if words[:1] == ['--settings'] and len(words) > 1:
+    # The installed command names its settings, and one that a session got from an earlier release names them again.
+    while words[:1] == ['--settings'] and len(words) > 1:
         settings, words = Path(words[1]).expanduser(), words[2:]
     # A client waits for its hook on every tool call, so a hook loads none of the commands.
     if words[:1] == ['hook']:

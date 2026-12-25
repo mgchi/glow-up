@@ -72,6 +72,7 @@ class UninstallTests(InstallTests):
         install(home)
         uninstall(home, apply=True)
         self.assertEqual([json.loads((home / name).read_text()) for name in ('.claude/settings.json', '.codex/hooks.json')], [{}, {}])
+        self.assertEqual(list((home / '.local/bin').iterdir()), [])
 
     def test_a_run_that_dies_while_deleting_is_finished_by_the_next(self) -> None:
         with patch.object(shutil, 'rmtree', side_effect=OSError('disk error')), self.assertRaises(OSError):

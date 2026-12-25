@@ -18,7 +18,7 @@ OPTIONS = {
     'github_user': ('', re.compile(r'[A-Za-z0-9-]+'), 'The GitHub user whose work to follow.'),
     'github_inventory_limit': (2000, (1, 10000), 'The most open pull requests to list.'),
     'model': ('sonnet', re.compile(r'[\w./:-]{1,128}'), 'The model for the refresh and its gatherers.'),
-    'stale_after_hours': (26.0, (1, 8760), 'Hours after the last full success before a session is told.'),
+    'stale_after_hours': (26.0, (0.01, 8760), 'Hours after the last full success before a session is told.'),
     'bootstrap_days': (14, (1, 365), 'How many days back the first run starts.'),
     'max_window_days': (7, (1, 90), 'The most days one run reads from a source. Under a day more is read with them.'),
     'bootstrap_budget_usd': (40.0, (0.01, 200), 'The most US dollars for each run until one publishes.'),
