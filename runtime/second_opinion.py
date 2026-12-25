@@ -4,10 +4,12 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from context_store import Problem, Project, Settings
@@ -20,6 +22,13 @@ EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 MODEL = re.compile(r'[\w./:-]{1,128}')
 TIMEOUT = 480
 LONGEST = 400_000
+# Starts a client with the question in the file `$0`, and ends it with all it started once the command that asked is gone: it would go on as
+# a paid call. Standard input is a pipe from that command, which closes even when the command is killed.
+KEEPER = '''exec 3<&0
+"$@" <"$0" 3<&- &
+client=$!
+(read -r _ <&3; kill -9 0) &
+wait $client'''
 # What Codex could act with, or tell the model about this computer.
 CODEX_FEATURES = ('shell_tool', 'unified_exec', 'shell_snapshot', 'code_mode_host', 'code_mode', 'multi_agent', 'multi_agent_v2', 'apps', 'plugins',
                   'remote_plugin', 'hooks', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser', 'in_app_local_automation',
@@ -67,22 +76,19 @@ def start(name: str, model: str, effort: str, folder: Path) -> subprocess.Popen[
     """Give a client the question. It runs in an empty folder, so that it finds no instructions and no files of a project."""
     environment = {key: value for key, value in os.environ.items() if key not in ('CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT')}
     environment['AGENT_CONTEXT_WORKER'] = '1'
+    if not shutil.which(name):
+        return None
     (folder / name).mkdir()
-    with (folder / 'question').open('rb') as question, (folder / f'{name}.out').open('wb') as output, (folder / f'{name}.err').open('wb') as errors:
-        try:
-            return subprocess.Popen(arguments(name, model, effort, folder / f'{name}.answer'), cwd=folder / name, env=environment, stdin=question,
-                                    stdout=output, stderr=errors, start_new_session=True)
-        except OSError:
-            return None
+    with (folder / f'{name}.out').open('wb') as output, (folder / f'{name}.err').open('wb') as errors:
+        return subprocess.Popen(['/bin/sh', '-c', KEEPER, str(folder / 'question'), *arguments(name, model, effort, folder / f'{name}.answer')],
+                                cwd=folder / name, env=environment, stdin=subprocess.PIPE, stdout=output, stderr=errors, start_new_session=True)
 
 
-def reply(name: str, process: subprocess.Popen[bytes] | None, folder: Path, timeout: float, until: float) -> tuple[bool, str]:
+def reply(name: str, process: subprocess.Popen[bytes] | None, folder: Path, timeout: float) -> tuple[bool, str]:
     """What a client answered, or why there is no answer."""
     if process is None:
         return False, f'The `{name}` command could not start. Install {NAMES[name]} and sign in to it first.'
-    try:
-        process.wait(max(0, until - time.monotonic()))
-    except subprocess.TimeoutExpired:
+    if process.returncode is None:
         return False, f'No answer within {timeout:g} seconds. Set a longer --timeout or a lower --effort.'
     output, errors = ((folder / f'{name}.{part}').read_text(encoding='utf-8', errors='replace') for part in ('out', 'err'))
     text, wrong = told(name, output, folder / f'{name}.answer')
@@ -92,13 +98,15 @@ def reply(name: str, process: subprocess.Popen[bytes] | None, folder: Path, time
     return False, f'{NAMES[name]} gave no answer (exit code {process.returncode}).' + (f' It said: {reason}' if reason else '')
 
 
-def ask(chosen: dict[str, dict[str, str]], question: str, timeout: float) -> list[tuple[bool, str]]:
-    """The reply of each client, asked at the same time."""
-    def stop(*_: object) -> None:
-        raise KeyboardInterrupt
-
-    before = signal.signal(signal.SIGTERM, stop)
+def ask(chosen: dict[str, dict[str, str]], question: str, timeout: float, say: Callable[[str, str], None]) -> bool:
+    """Ask each client at the same time and tell each reply as soon as it is there. Whether one of them is an answer."""
+    # A signal only leaves a note, so none can come between the start of a client and the record of it. One that `nohup` or a shell has this
+    # command ignore stays ignored.
+    stopped: list[int] = []
+    before = {number: signal.signal(number, lambda number, _: stopped.append(number)) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+              if signal.getsignal(number) != signal.SIG_IGN}
     started: dict[str, subprocess.Popen[bytes] | None] = {}
+    answered = False
     try:
         with tempfile.TemporaryDirectory(prefix='glow-up-ask-') as base:
             folder = Path(base)
@@ -106,20 +114,30 @@ def ask(chosen: dict[str, dict[str, str]], question: str, timeout: float) -> lis
             try:
                 for name, model in chosen.items():
                     started[name] = start(name, **model, folder=folder)
-                until = time.monotonic() + timeout
-                return [reply(name, process, folder, timeout, until) for name, process in started.items()]
+                waiting, until = dict(started), time.monotonic() + timeout
+                while waiting and not stopped:
+                    for name, process in list(waiting.items()):
+                        if process is None or process.poll() is not None or time.monotonic() > until:
+                            good, text = reply(name, waiting.pop(name), folder, timeout)
+                            say(name, text)
+                            answered |= good
+                    time.sleep(0.05)
+                if stopped:
+                    raise KeyboardInterrupt
+                return answered
             finally:
-                # A client goes with all that it started, also when this command is stopped: it would go on as a paid call.
                 for process in filter(None, started.values()):
                     with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                    process.communicate()
     finally:
-        signal.signal(signal.SIGTERM, before)
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
-def opinions(settings: Settings, folder: Path, who: str, question: str, given: dict[str, str | None], timeout: float | None) -> tuple[bool, str]:
-    """The answers as text, and whether there is one at all."""
+def opinions(settings: Settings, folder: Path, who: str, question: str, given: dict[str, str | None], timeout: float | None,
+             say: Callable[[str], None]) -> bool:
+    """Tell each answer as text. Whether there is one at all."""
     question = question.strip()
     if not question:
         raise Problem('Put the question on standard input, or name a file with --file.')
@@ -136,6 +154,4 @@ def opinions(settings: Settings, folder: Path, who: str, question: str, given: d
     chosen = {name: choice(settings, project, name, given) for name in names}
     saved = settings.raw.get('ask')
     limit = timeout or (saved.get('timeout') if isinstance(saved, dict) else None) or TIMEOUT
-    replies = ask(chosen, question, limit)
-    sections = [f'## {NAMES[name]} ({chosen[name]["model"]}, {chosen[name]["effort"]} effort)\n\n{text}' for name, (_, text) in zip(names, replies)]
-    return any(good for good, _ in replies), '\n\n'.join(sections)
+    return ask(chosen, question, limit, lambda name, text: say(f'## {NAMES[name]} ({chosen[name]["model"]}, {chosen[name]["effort"]} effort)\n\n{text}\n'))

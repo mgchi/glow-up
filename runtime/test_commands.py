@@ -3,11 +3,14 @@
 import contextlib
 import io
 import os
+import subprocess
+import sys
 import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import agent_context
 import commands
 from agent_context import VERSION
 from context_store import ROOM, Settings
@@ -45,10 +48,10 @@ class RememberTests(Sandbox):
 
     def test_the_agent_can_word_the_rule(self) -> None:
         self.types('no, the second one, always')
-        said = self.glow_up('remember', 'the second one, always', '--as', 'Deploy with make ship, not with the script.', '--key', 'deploy')
-        self.assertEqual(said, 'Saved for my-app: Deploy with make ship, not with the script. (typed: "the second one, always") [deploy]\n')
+        said = self.glow_up('remember', 'no, the second one, always', '--as', 'Deploy with make ship, not with the script.', '--key', 'deploy')
+        self.assertEqual(said, 'Saved for my-app: Deploy with make ship, not with the script. (typed: "no, the second one, always") [deploy]\n')
         [line] = self.store.lines()
-        self.assertEqual((line.text, line.said), ('Deploy with make ship, not with the script. (typed: "the second one, always")', 'the second one, always'))
+        self.assertEqual((line.text, line.said), ('Deploy with make ship, not with the script. (typed: "no, the second one, always")', 'no, the second one, always'))
 
     def test_a_wording_never_hides_what_the_user_typed(self) -> None:
         # In a run of the carry-over test the wording left out what production runs on, and the next session could not tell.
@@ -60,6 +63,27 @@ class RememberTests(Sandbox):
         for line, wording in ((typed, f'{typed} That holds for tests too.'), (('Explain it well. ' * 70).strip(), 'Explain things well.')):
             with self.subTest(wording=wording):
                 self.assertIn(f'Saved for my-app: {wording} [one]', self.glow_up('remember', line, '--as', wording, '--key', 'one'))
+
+    def test_a_part_of_a_sentence_is_kept_with_the_whole_one(self) -> None:
+        # The part alone can say something else than the user did.
+        for typed, part, whole in (
+                ('Fix the pager. For this PR only, skip the end-to-end tests. Thanks!', 'skip the end-to-end tests.', 'For this PR only, skip the end-to-end tests.'),
+                ('Never push to main.', 'push to main', 'Never push to main.'),
+                ('For this week,\nUse the old API.\nThen go on.', 'Use the old API.', 'For this week, Use the old API.'),
+                ('テストを直して。今週だけ、返信は日本語で。よろしく。', '返信は日本語で。', '今週だけ、返信は日本語で。'),
+                ('Rename it.\n\n- Tests\n- Never use tabs, please\n- Docs', 'use tabs', 'Never use tabs, please')):
+            with self.subTest(part=part):
+                self.types(typed)
+                self.assertIn(f'{part} (typed: "{whole}") [part]', self.glow_up('remember', part, '--key', 'part'))
+        self.assertEqual(self.store.lines()[0].said, 'Never use tabs, please')
+
+    def test_whole_sentences_are_kept_as_they_are(self) -> None:
+        for typed, line in (('Fix the pager. Use tabs, e.g. in Go files. Thanks!', 'Use tabs, e.g. in Go files'), ('ok\nalways use pnpm here\nthen fix the pager', 'always use pnpm here'),
+                            ('Rules:\n1. Use tabs here.\n2) Run make check.', 'Run make check.'), ('* Use tabs here.\n* Run make check.', '* Use tabs here.'),
+                            ('I decided: we ship on Thursdays. Go!', 'I decided: we ship on Thursdays. Go!'), ('Don’t use “smart” quotes.', 'Don\'t use "smart" quotes.')):
+            with self.subTest(line=line):
+                self.types(typed)
+                self.assertIn(f': {line} [part]', self.glow_up('remember', line, '--key', 'part'))
 
     def test_a_key_replaces_a_line_where_it_is_saved(self) -> None:
         self.types('Keep answers brief. Keep answers under 40 words. Keep answers long here.')
@@ -83,6 +107,34 @@ class RememberTests(Sandbox):
         self.assertEqual(self.saved(), [('personal', 'keep-answers-brief', 'Keep answers brief.')])
         self.assertIn('Already saved', self.glow_up('remember', 'Keep answers brief.'))
 
+    def test_a_line_takes_the_place_of_another_only_where_its_key_says_so(self) -> None:
+        first, second = 'When you write a commit message, start with the ticket number.', 'When you write a commit message, use the imperative mood.'
+        self.types(f'{first} {second} Use tabs in every project.')
+        self.glow_up('remember', first)
+        self.assertNotIn('takes the place', self.glow_up('remember', second, '--everywhere'))
+        self.assertEqual(sorted(self.saved()), [('my-app', 'when-you-write-a-commit-message', first), ('personal', 'when-you-write-a-commit-message-2', second)])
+        said = self.glow_up('remember', 'Use tabs in every project.', '--everywhere', '--key', 'when-you-write-a-commit-message')
+        self.assertIn(f'It takes the place of: {first}', said)
+        self.assertEqual([scope for scope, _, _ in self.saved()], ['personal', 'personal'])
+
+    def test_two_saves_at_once_are_both_kept(self) -> None:
+        # An agent can send both in one turn, and their keys start from the same six words.
+        lines = ('When you write a commit message, start with the ticket number.', 'When you write a commit message, use the imperative mood.')
+        self.types(' '.join(lines))
+        others = []
+
+        def meanwhile(*given: object) -> str:
+            others.append(subprocess.Popen([sys.executable, Path(__file__).with_name('agent_context.py'), '--settings', self.settings_path, 'remember', lines[1]], cwd=self.app, stdout=subprocess.DEVNULL))
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                others[0].wait(1)
+            return key_for(*given)
+
+        key_for = commands.key_for
+        with patch('commands.key_for', side_effect=meanwhile):
+            self.glow_up('remember', lines[0])
+        self.assertEqual(others[0].wait(10), 0)
+        self.assertEqual({text for _, _, text in self.saved()}, set(lines))
+
     def test_two_lines_that_start_alike_get_keys_of_their_own(self) -> None:
         lines = ('Run the unit tests before every commit.', 'Run the unit tests before every push.')
         self.types(' '.join(lines))
@@ -103,6 +155,12 @@ class RememberTests(Sandbox):
         self.assertEqual(self.saved(), before)
         self.assertIn('Saved for my-app', self.glow_up('remember', line, '--key', 'rule-3'))
         self.assertEqual(len(self.saved()), len(before))
+        # Glow Up 0.3 could hold more than that. A shorter line can still take the place of one.
+        for number in range(3):
+            self.store.save('my-app', f'more-{number}', f'{number:02d} ' + 'x' * 980, 'x', 'prompt-1')
+        self.types('Keep answers brief. Use tabs in this project.')
+        self.assertIn('Saved for my-app', self.glow_up('remember', 'Keep answers brief.', '--key', 'rule-4'))
+        self.assertIn('have reached', self.glow_up('remember', 'Use tabs in this project.', status=1))
 
     def test_a_repository_becomes_a_project_with_its_first_line(self) -> None:
         other = self.repository('Exports & Mail')
@@ -142,6 +200,15 @@ class RememberTests(Sandbox):
             with self.subTest(words=words):
                 self.assertIn(reason, self.glow_up('remember', *words, status=1))
         self.assertEqual(self.saved(), [])
+
+
+    def test_a_damaged_store_is_named(self) -> None:
+        self.write(self.context / 'local/state.sqlite3', 'This is no database. ' * 100)
+        for words in (('status',), ('remember', SHIP), ('forget', 'one')):
+            with self.subTest(words=words):
+                said = self.glow_up(*words, status=1)
+                self.assertIn(f'{self.context}/local/state.sqlite3 cannot be used: file is not a database.', said)
+                self.assertNotIn('sandbox', said)
 
 
 class ForgetTests(Sandbox):
@@ -240,6 +307,26 @@ class ProjectCommandTests(Sandbox):
         self.assertEqual(self.settings_path.read_bytes(), before)
         self.assertFalse((self.context / 'workspaces').exists())
 
+    def test_a_folder_named_in_another_letter_case_is_the_same_folder(self) -> None:
+        other = self.repository('Exports')
+        if not (self.home / 'CODE/exports').exists():
+            self.skipTest('This disk tells the letter cases apart.')
+        self.glow_up('project', 'add', self.home / 'CODE/exports')
+        project = Settings(self.settings_path).project('exports')
+        self.assertEqual((project.roots, project.common_dirs), ([other], [other / '.git']))
+
+    def test_an_entry_that_cannot_be_used_is_named_before_any_change(self) -> None:
+        for broken in ({'context_dir': 'notes'}, {'roots': 'code'}, {'context_sources': ['notes.md']}):
+            with self.subTest(broken=broken):
+                self.configure(project={'roots': None, **broken})
+                before = self.settings_path.read_bytes()
+                said = self.glow_up('project', 'add', 'my-app', status=1)
+                self.assertIn(f'The project my-app in {self.settings_path} cannot be used.', said)
+                self.assertEqual(self.settings_path.read_bytes(), before)
+        self.configure(project={'roots': None, 'common_dirs': None})
+        self.glow_up('project', 'add', 'my-app')
+        self.assertEqual(Settings(self.settings_path).project('my-app').roots, [self.app])
+
     def test_a_removed_project_keeps_its_lines_and_notes(self) -> None:
         self.store.save('my-app', 'deploy', SHIP, SHIP, 'prompt-1')
         note = self.write(self.notes / 'context.md', 'Keep this.\n')
@@ -299,6 +386,16 @@ class OtherCommandTests(Sandbox):
                 said = self.glow_up(*words, status=status)
                 self.assertIn('left in Glow Up 0.4', said)
                 self.assertIn(part, said)
+
+    def test_a_command_that_an_earlier_release_gave_a_session_still_names_its_settings(self) -> None:
+        # The command itself passes the settings as well, and then the words of the session follow.
+        words = ['agent_context.py', '--settings', '/missing/settings.json', '--settings', str(self.settings_path), 'checkpoint', '--run', 'x']
+        with patch('sys.argv', words), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(agent_context.main(), 1)
+        self.assertIn('left in Glow Up 0.4', said.getvalue())
+        with patch('sys.argv', [*words[:5], 'status']), contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(agent_context.main(), 0)
+        self.assertIn('This folder is', said.getvalue())
 
     def test_load_prints_what_a_session_starts_with(self) -> None:
         self.store.save('my-app', 'deploy', SHIP, SHIP, 'prompt-1')

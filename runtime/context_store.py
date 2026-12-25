@@ -10,16 +10,18 @@ from collections import namedtuple
 from collections.abc import Iterator
 from pathlib import Path
 
-from credentials import redact
+from credentials import REMOVED, redact
 
 SLUG = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*')
 RESERVED = {'personal', 'local', 'workspaces', 'projects', 'customers', 'meetings'}
 KEY = re.compile(r'[a-z0-9][a-z0-9_.-]{0,79}')
 PERSONAL = 'personal'
+# How the name of a kept prompt starts that holds only what the user typed.
+TYPED = 'prompt-'
 CAPTURE_DAYS = 7
 PROMPT_CHARS = 24_000
-# What one project and the personal lines may hold together. A session starts with all of it.
-ROOM = 16_000
+# What one project and the personal lines may hold together. A session starts with all of it, in two parts that a line does not cross.
+ROOM = 14_000
 
 Line = namedtuple('Line', 'scope key kind text said updated expires')
 
@@ -220,6 +222,9 @@ class Store:
                 yield connection
         except sqlite3.OperationalError as error:
             raise Problem(self.unwritable(error)) from None
+        except sqlite3.DatabaseError as error:
+            raise Problem(f'{self.database} cannot be used: {error}. Move it out of the way, and Glow Up starts a new one. '
+                          f'Copies from updates are in {self.settings.path.parent}/backups') from None
         finally:
             connection.close()
 
@@ -253,18 +258,34 @@ class Store:
             return connection.execute('DELETE FROM memory WHERE scope=? AND key=?', (scope, key)).rowcount > 0
 
     def record_prompt(self, prompt: str) -> None:
-        now, name = time.time(), f'prompt-{os.urandom(12).hex()}'
-        payload = {'run_id': name, 'prompt': redact(prompt[:PROMPT_CHARS + 4000])[:PROMPT_CHARS], 'scope': PERSONAL, 'final': '', 'created': now, 'preference_import': False}
+        """Keep what the user typed of a prompt."""
+        from typed_text import direct_user_text
+        text = redact(direct_user_text(prompt, complete=True)).strip()
+        if not text:
+            return
+        if len(text) > PROMPT_CHARS:
+            # A rule stands before or after a long log.
+            text = f'{text[:PROMPT_CHARS // 2]}\n\n{text[-PROMPT_CHARS // 2:]}'
+        now, name = time.time(), f'{TYPED}{os.urandom(12).hex()}'
+        payload = {'run_id': name, 'prompt': text, 'scope': PERSONAL, 'final': '', 'created': now, 'preference_import': False}
         with self.connection() as connection:
             connection.execute('INSERT INTO capture VALUES (?, ?, ?)', (name, now, json.dumps(payload, ensure_ascii=False)))
             connection.execute('DELETE FROM capture WHERE created<?', (now - self.settings.capture_days * 86400,))
 
     def prompts(self) -> list[tuple[str, str]]:
-        """The kept prompts with the name of each, newest first."""
+        """What the user typed in the last days, newest first, each with the name of its prompt."""
+        from typed_text import direct_user_text
         with self.connection() as connection:
             rows = connection.execute('SELECT run_id, payload FROM capture WHERE created>=? ORDER BY created DESC',
                                       (time.time() - self.settings.capture_days * 86400,)).fetchall()
-        return [(name, json.loads(payload)['prompt']) for name, payload in rows]
+        found = []
+        for name, payload in rows:
+            text = json.loads(payload)['prompt']
+            if not name.startswith(TYPED):
+                # Earlier releases kept the whole prompt. The end of a quoted text may be in what they cut off or took out.
+                text = direct_user_text(text, complete=len(text) < PROMPT_CHARS and REMOVED not in text)
+            found.append((name, text))
+        return found
 
     def mark(self, key: str) -> None:
         now = time.time()

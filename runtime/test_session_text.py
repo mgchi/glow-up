@@ -6,6 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
+from commands import LONGEST
 from context_store import ROOM, Settings
 from session_text import BACKGROUND, LESSONS, OLDER, OPINION_WANTED, PART, STATED, parts, share
 from test_support import TOKEN, Sandbox, git
@@ -63,6 +64,24 @@ class SessionTextTests(Sandbox):
             self.assertIn(f'Start of {name}.', rest)
         self.assertIn('End of inbox.', rest)
         self.assertEqual(rest.count('[Cut here. The rest is in the file.]'), 5)
+
+    def test_whatever_can_be_saved_reaches_the_session(self) -> None:
+        # The longest lines leave the most room unused at the end of a part.
+        for size in (LONGEST, 700, 90):
+            with self.subTest(size=size):
+                self.configure()
+                self.store.database.unlink(missing_ok=True)
+                self.write(self.notes / 'context.md', 'A note. ' * 2000)
+                number = 0
+                with self.assertRaisesRegex(AssertionError, 'have reached'):
+                    while True:
+                        number += 1
+                        line = f'Rule number {number}: '.ljust(size, 'x')
+                        self.types(line)
+                        self.glow_up('remember', line, '--key', f'{"long-" * 14}key-{number}')
+                context = self.starts_with()
+                self.assertEqual([other for other in range(1, number) if f'Rule number {other}: ' not in context], [])
+                self.assertNotIn('did not fit', context)
 
     def test_lines_that_cannot_fit_are_counted(self) -> None:
         # A store of an earlier release can hold more than a session has room for.

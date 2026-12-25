@@ -18,6 +18,7 @@ _CLEAN_TAG = re.compile(r"""
     \s* (/?) >""", re.VERBOSE)
 _CLEAN_END = re.compile(r"\s*>")
 _OPEN_QUOTE = re.compile(r"=\s*'[^']*\Z")
+_ITEM = re.compile(r"(?:[-*+•]|\d{1,3}[.)])\s")
 
 
 def _well_formed(prompt: str, raw: str, start: int, tag: re.Match[str]) -> re.Match[str] | None:
@@ -64,9 +65,14 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
     malformed = False
     inside = 0  # Where the latest tag that ran past its line ends.
     offset = 0
+    listed = follows = False  # Whether a list goes on here, and whether the line above says something.
     for raw in prompt.splitlines(keepends=True):
         start, offset = offset, offset + len(raw)
         line = raw.strip()
+        # An indented line is code, except for an item of a list and the rest of one.
+        item, indented = bool(_ITEM.match(line)), raw.startswith(("    ", "\t"))
+        code = indented and not (listed and (item or follows))
+        listed, follows = item and not code or listed and (indented or not line or raw[0] == " "), bool(line)
         match = re.match(r"^(`{3,}|~{3,})", line)
         if match:
             marker = match.group(1)
@@ -104,7 +110,7 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
             quoted = True
             position = finish
             inside = max(inside, start + finish)
-        if quoted or tags or malformed or raw.startswith(("    ", "\t")) or line.startswith((">", '"', "'")):
+        if quoted or tags or malformed or code or line.startswith((">", '"', "'")):
             result.append("")
             continue
         result.append(line)

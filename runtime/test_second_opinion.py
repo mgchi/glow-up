@@ -2,6 +2,7 @@
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -27,7 +28,7 @@ case "$(cat "$HOME/mode-$(basename "$0")" 2>/dev/null)" in
     error) echo '{"type": "result", "is_error": true, "result": "Not this time."}'; exit 0 ;;
     empty) exit 0 ;;
     text) echo 'No JSON here.'; exit 0 ;;
-    slow) sleep 30 & echo $! > "$HOME/child"; sleep 30 ;;
+    slow) sleep 30 & echo $! > "$seen.child"; sleep 30 ;;
     events) echo '[{"type": "system"}, {"type": "result", "result": " From a list of events. "}]' ;;
     large) head -c 3000000 /dev/zero | tr '\0' 'x' >&2; echo '{"type": "result", "result": "Large."}'; [ -n "$answer" ] && echo Large. > "$answer" ;;
     *) echo '{"type": "result", "result": "Claude says yes."}'; [ -n "$answer" ] && echo 'Codex says no.' > "$answer" ;;
@@ -41,9 +42,11 @@ class OpinionTests(Sandbox):
         super().setUp()
         for name in ('claude', 'codex'):
             self.write(self.home / 'bin' / name, CLIENT).chmod(0o755)
-        path = patch.dict(os.environ, {'PATH': f'{self.home}/bin:/usr/bin:/bin'})
-        path.start()
-        self.addCleanup(path.stop)
+        nothing = open(os.devnull, encoding='utf-8')
+        self.addCleanup(nothing.close)
+        for part in (patch.dict(os.environ, {'PATH': f'{self.home}/bin:/usr/bin:/bin'}), patch('sys.stdin', nothing)):
+            part.start()
+            self.addCleanup(part.stop)
 
     def mode(self, **modes: str) -> None:
         for name, mode in modes.items():
@@ -123,45 +126,64 @@ class OpinionTests(Sandbox):
         self.assertEqual(self.glow_up('ask', 'both', question).count('Large.'), 2)
         self.assertEqual(self.seen('claude', '.stdin'), question.strip())
 
-    def assert_ended(self) -> None:
-        """What the client started is gone."""
-        child = int((self.home / 'child').read_text())
-        for _ in range(50):
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
-        self.fail('What the client started still runs.')
+    def child_of(self, name: str) -> int:
+        """What a slow client started, once it has."""
+        child = self.home / f'seen-{name}.child'
+        for _ in range(500):
+            if child.is_file() and (number := child.read_text().strip()):
+                child.unlink()
+                return int(number)
+            time.sleep(0.02)
+        self.fail('The client did not start.')
+
+    def assert_ended(self, *children: int) -> None:
+        for child in children:
+            for _ in range(100):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail('What the client started still runs.')
 
     def test_a_command_that_is_stopped_ends_the_paid_calls_it_started(self) -> None:
         self.mode(claude='slow', codex='slow')
         # A shell's background job ignores SIGINT and so does all it starts, unless something handles the signal in between.
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
-        for sent in (signal.SIGINT, signal.SIGTERM):
+        for sent in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGKILL):
             with self.subTest(sent=sent.name):
-                (self.home / 'child').unlink(missing_ok=True)
                 asked = subprocess.Popen([sys.executable, Path(__file__).with_name('agent_context.py'), '--settings', self.settings_path, 'ask', 'both', 'x'],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                for _ in range(200):
-                    if (self.home / 'child').is_file() and (self.home / 'child').read_text().strip():
-                        break
-                    time.sleep(0.02)
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                children = self.child_of('claude'), self.child_of('codex')
                 asked.send_signal(sent)
                 try:
-                    said = asked.communicate(timeout=3)[1]
+                    said = asked.communicate(timeout=10)[1]
                 finally:
                     asked.kill()
                 self.assertNotEqual(asked.returncode, 0)
                 self.assertNotIn('Traceback', said)
-                self.assert_ended()
+                self.assert_ended(*children)
+
+    def test_an_answer_is_told_as_soon_as_it_is_there(self) -> None:
+        # The answer that is in was paid for, also when the command is stopped before the other one comes.
+        for slow, other in (('claude', 'Codex says no.'), ('codex', 'Claude says yes.')):
+            with self.subTest(slow=slow):
+                self.mode(**{'claude': '', 'codex': '', slow: 'slow'})
+                asked = subprocess.Popen([sys.executable, Path(__file__).with_name('agent_context.py'), '--settings', self.settings_path, 'ask', 'both', 'x'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+                said = asked.stdout.readline() + asked.stdout.readline() + asked.stdout.readline()
+                self.assertIn(other, said)
+                child = self.child_of(slow)
+                asked.kill()
+                asked.communicate()
+                self.assert_ended(child)
 
     def test_a_client_that_takes_too_long_ends_with_all_it_started(self) -> None:
         self.mode(claude='slow')
         started = time.monotonic()
         self.assertIn('No answer within 0.5 seconds.', self.glow_up('ask', 'claude', 'x', '--timeout', '0.5', status=1))
         self.assertLess(time.monotonic() - started, 5)
-        self.assert_ended()
+        self.assert_ended(self.child_of('claude'))
         self.configure(ask={'timeout': 0.4})
         self.assertIn('No answer within 0.4 seconds.', self.glow_up('ask', 'claude', 'x', status=1))
 
@@ -188,6 +210,39 @@ class OpinionTests(Sandbox):
         with open(read, encoding='utf-8') as given, patch('sys.stdin', given):
             self.glow_up('ask', 'claude')
         self.assertEqual(self.seen('claude', '.stdin'), 'From a pipe.')
+
+    def test_what_is_piped_in_comes_with_the_question(self) -> None:
+        def ask(*words: object, more: bytes) -> str:
+            read, write = os.pipe()
+            os.write(write, more)
+            os.close(write)
+            with open(read, encoding='utf-8') as given, patch('sys.stdin', given):
+                self.glow_up('ask', 'claude', *words)
+            return self.seen('claude', '.stdin')
+
+        self.assertEqual(ask('Is this diff safe?', more=b'+one line\n'), 'Is this diff safe?\n\n+one line')
+        self.assertEqual(ask('Is this diff safe?', more=b''), 'Is this diff safe?')
+        self.write(self.home / 'question.txt', 'From a file.\n')
+        self.assertEqual(ask('--file', self.home / 'question.txt', more=b'caf\xe9\n'), 'From a file.\n\ncaf\ufffd')
+        self.assertEqual(ask('Is this plan sound?', '--file', self.home / 'question.txt', more=b''), 'Is this plan sound?\n\nFrom a file.')
+
+    def test_an_input_that_stays_open_and_silent_holds_nothing_up(self) -> None:
+        read, write = os.pipe()
+        self.addCleanup(os.close, write)
+        with open(read, encoding='utf-8') as given, patch('sys.stdin', given), patch('commands.INPUT_SECONDS', 0.1):
+            self.glow_up('ask', 'claude', 'One queue or two?')
+        self.assertEqual(self.seen('claude', '.stdin'), 'One queue or two?')
+        # Claude Code can give a command a socket that stays open. No shell pipes a text through one.
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        started = time.monotonic()
+        with ours, ours.makefile(encoding='utf-8') as given, patch('sys.stdin', given), patch('commands.INPUT_SECONDS', 5):
+            said = self.glow_up('ask', 'claude', 'Three queues?')
+        self.assertEqual((self.seen('claude', '.stdin'), 'standard input' in said), ('Three queues?', False))
+        self.assertLess(time.monotonic() - started, 4)
+        with patch('sys.stdin', None):
+            self.glow_up('ask', 'claude', 'No input at all?')
+        self.assertEqual(self.seen('claude', '.stdin'), 'No input at all?')
 
 
 if __name__ == '__main__':

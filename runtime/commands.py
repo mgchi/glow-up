@@ -2,8 +2,12 @@
 
 import argparse
 import contextlib
+import fcntl
 import json
+import os
 import re
+import select
+import stat
 import subprocess
 import sys
 import time
@@ -13,16 +17,24 @@ from pathlib import Path
 
 import credentials
 from agent_context import VERSION, __doc__ as ABOUT
-from context_store import (KEY, PERSONAL, PROMPT_CHARS, RESERVED, ROOM, SLUG, Line, Problem, Project, Settings, Store, git_store,
-                           installed_home, lock, read_settings, save_settings)
+from context_store import (KEY, PERSONAL, RESERVED, ROOM, SLUG, Line, Problem, Project, Settings, Store, git_store, installed_home, lock,
+                           read_settings, save_settings)
 from hooks import cli
 from operating_config import change, show
 from session_text import Notes, parts, scopes, shown
 
 # A model may write another quote or dash than the user typed.
 SIGNS = str.maketrans({'‘': "'", '’': "'", '“': '"', '”': '"', '–': '-', '—': '-', '…': '...'})
+ITEM = r'\s*(?:[-*+•]|\d{1,3}[.)])\s+'
+# What parts one sentence from the next: the sign of an item, a blank line, the end of a line that does not lead on to the next, and the
+# end of the sentence itself.
+BREAK = re.compile(rf'(?:\A|\n){ITEM}|\n\s*\n|(?<![,;:])\n|(?<=[.!?])\s+|(?<=[。！？])\s*')
 LONGEST = 1200
+# A line says the same with and without these around it.
+ENDS = ' .,;:!?。！？"\'`*_()-'
 CLIENTS = {'claude': 'Claude Code', 'codex': 'Codex'}
+# How long a question that is there already waits for what may be piped in with it.
+INPUT_SECONDS = 30
 # Commands of earlier releases. A session that began before an update still knows them.
 RETIRED = {
     **dict.fromkeys(('begin', 'finish', 'collect', 'refresh', 'cleanup', 'cooldown'), 'It is not needed any more, and nothing takes its place.'),
@@ -38,15 +50,24 @@ def level(text: str) -> str:
     return ' '.join(text.translate(SIGNS).split()).casefold()
 
 
-def typed(store: Store, line: str) -> str:
-    """The name of the newest prompt in which the user typed this line, outside quoted and pasted text."""
-    from typed_text import direct_user_text
+def sentence(text: str, line: str) -> str:
+    """The whole sentence of a text, or the sentences, that a line of it is from."""
+    text, words = text.translate(SIGNS), re.sub(f'^{ITEM}', '', line.translate(SIGNS)).split()
+    place = re.search(r'\s+'.join(map(re.escape, words)), text, re.IGNORECASE)
+    if not place:
+        return line
+    breaks = [found.span() for found in BREAK.finditer(text)]
+    start = max((end for _, end in breaks if end <= place.start()), default=0)
+    end = min((start for start, _ in breaks if start >= place.end()), default=len(text))
+    return ' '.join(text[start:end].split())
+
+
+def typed(store: Store, line: str) -> tuple[str, str]:
+    """The newest prompt in which the user typed this line, outside quoted and pasted text, and the whole sentence it is from."""
     wanted = level(line)
-    for name, prompt in store.prompts():
-        # A closing tag may be in what was cut off or taken out.
-        whole = len(prompt) < PROMPT_CHARS and credentials.REMOVED not in prompt
-        if wanted in level(prompt) and wanted in level(direct_user_text(prompt, complete=whole)):
-            return name
+    for name, text in store.prompts():
+        if wanted in level(text):
+            return name, sentence(text, line)
     raise Problem(f'The user typed no such line in the last {store.settings.capture_days} days. Pass their own words, exactly as they typed them, '
                   'and put your wording in --as "<the rule in one sentence>". Pasted and quoted text does not count.')
 
@@ -64,11 +85,23 @@ def slug_for(name: str, settings: Settings) -> str:
     return next(found for found in (slug, *(f'{slug}-{number}' for number in range(2, 1000))) if not settings.project(found))
 
 
+def as_on_disk(folder: Path) -> Path:
+    """A folder's path in the letter case it has there. A Mac also finds one that is typed in another, and a session would not match it."""
+    if not hasattr(fcntl, 'F_GETPATH'):
+        return folder
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        return Path(os.fsdecode(fcntl.fcntl(handle, fcntl.F_GETPATH, bytes(1024)).rstrip(b'\0')))
+    finally:
+        os.close(handle)
+
+
 def add_project(settings_path: Path, folder: Path, name: str | None = None, advisers: bool | None = None) -> Project:
     """Register a folder, by its repository when it has one, so that each worktree of it counts as the same project."""
     folder = folder.expanduser().resolve()
     if not folder.is_dir():
         raise Problem(f'{folder} is not a folder.')
+    folder = as_on_disk(folder)
     store = git_store(folder)
     top = next((place for place in (folder, *folder.parents) if (place / '.git').exists()), folder) if store else folder
     if top in (Path.home().resolve(), Path('/')):
@@ -88,9 +121,13 @@ def add_project(settings_path: Path, folder: Path, name: str | None = None, advi
         if entry is None:
             entry = {'slug': name}
             entries.append(entry)
+        try:
+            Project(entry, settings.root)
+        except Problem as error:
+            raise Problem(f'The project {name} in {settings_path} cannot be used. {error}') from None
         for field, place in (('roots', top), ('common_dirs', store)):
-            if place and str(place) not in entry.setdefault(field, []):
-                entry[field].append(str(place))
+            if place and str(place) not in (known := entry.get(field) or []):
+                entry[field] = [*known, str(place)]
         if advisers is not None:
             entry['advisers'] = advisers
         save_settings(settings_path, raw)
@@ -112,10 +149,10 @@ def remember(settings_path: Path, folder: Path, options: argparse.Namespace) -> 
         raise Problem('This line holds a credential, which Glow Up does not keep.')
     if options.key and not KEY.fullmatch(options.key):
         raise Problem('A key is lowercase letters, digits, dots, hyphens and underscores, such as test-command.')
-    source = typed(store, line)
-    # A wording can leave out part of what the user said, so a session gets their line too.
-    both = f'{text} (typed: "{line}")'
-    if level(line) not in level(text) and len(both) <= LONGEST:
+    source, whole = typed(store, line)
+    # A wording, and a part of a sentence, can leave out what the user meant, so a session gets their whole sentence too.
+    both = f'{text} (typed: "{whole}")'
+    if level(whole).strip(ENDS) not in level(text) and len(both) <= LONGEST:
         text = both
     project, added = settings.project_at(folder), False
     if not project and not options.everywhere:
@@ -123,30 +160,32 @@ def remember(settings_path: Path, folder: Path, options: argparse.Namespace) -> 
             raise Problem('This folder is no project yet. Add --everywhere to keep the line for every project, or run glow-up project add here first.')
         project, added = add_project(settings_path, folder), True
         settings = Settings(settings_path)
-    here = {saved.key: saved for saved in store.lines(project.slug)} if project else {}
-    personal = {saved.key: saved for saved in store.lines(PERSONAL)}
-    same = next((saved for saved in (*personal.values(), *here.values()) if level(saved.text) == level(text)), None)
-    if same and (same.scope == PERSONAL or not options.everywhere):
-        print(f'Already saved: {shown(same)[2:]}')
-        replaced = here.get(options.key) or personal.get(options.key)
-        if replaced and replaced != same and store.forget(replaced.scope, replaced.key):
-            print(f'It takes the place of: {replaced.text}')
-        return
-    # A key the project does not know but the personal lines do names the line to change there.
-    scope = PERSONAL if options.everywhere or (options.key in personal and options.key not in here) else project.slug
-    key = options.key or (same.key if same and same.key not in personal else key_for(text, personal if scope == PERSONAL else here))
-    old = (personal if scope == PERSONAL else here).get(key)
-    # A line that is now kept for every project leaves this one.
-    moved = {saved for saved in (same, here.get(key)) if saved} if options.everywhere else set()
-    kept = [saved for saved in (*here.values(), *personal.values()) if saved != old and saved not in moved]
-    if sum(len(shown(saved)) + 1 for saved in kept) + len(text) + len(key) + 6 > ROOM:
-        raise Problem(f'The saved lines have reached {ROOM:,} characters, and every session starts with them. Replace one with --key, or drop one with '
-                      'glow-up forget <key>. glow-up status lists them.')
-    store.save(scope, key, text, line[:2400], source)
-    for saved in moved:
-        store.forget(saved.scope, saved.key)
-    print(f'Saved for {"every project" if scope == PERSONAL else scope}: {text} [{key}]')
-    if old:
+    # An agent can save two lines at once. The second has to see the key that the first one took.
+    with lock(store.database.with_name('save.lock')):
+        here = {saved.key: saved for saved in store.lines(project.slug)} if project else {}
+        personal = {saved.key: saved for saved in store.lines(PERSONAL)}
+        same = next((saved for saved in (*personal.values(), *here.values()) if level(saved.text) == level(text)), None)
+        # The line that the key names. Where both have one, it is the one of the place that this line goes to.
+        old = next((place[options.key] for place in ((personal, here) if options.everywhere else (here, personal)) if options.key in place), None)
+        if same and (same.scope == PERSONAL or not options.everywhere):
+            print(f'Already saved: {shown(same)[2:]}')
+            leaving = {old} - {same, None}
+        else:
+            scope = PERSONAL if options.everywhere or old and old.scope == PERSONAL else project.slug
+            key = options.key or (same.key if same and same.key not in personal else key_for(text, {**personal, **here}))
+            # A line that is now kept for every project leaves this one.
+            leaving = {old, same} - {None}
+            size = [len(shown(saved)) + 1 for saved in (*here.values(), *personal.values())]
+            new = sum(size) - sum(len(shown(saved)) + 1 for saved in leaving) + len(text) + len(key) + 6
+            if new > max(ROOM, sum(size)):
+                raise Problem(f'The saved lines have reached {ROOM:,} characters, and every session starts with them. Replace one with --key, or '
+                              'drop one with glow-up forget <key>. glow-up status lists them.')
+            store.save(scope, key, text, whole[:2400], source)
+            print(f'Saved for {"every project" if scope == PERSONAL else scope}: {text} [{key}]')
+            leaving = {saved for saved in leaving if (saved.scope, saved.key) != (scope, key)}
+        for saved in leaving:
+            store.forget(saved.scope, saved.key)
+    if old and old != same:
         print(f'It takes the place of: {old.text}')
     if added:
         print(f'This folder is now the project {project.slug}. Longer notes for it go in {project.notes}/context.md')
@@ -241,15 +280,27 @@ def project_command(settings_path: Path, folder: Path, options: argparse.Namespa
         print(f'To fix: {warning}')
 
 
+def piped(seconds: float | None) -> str:
+    """What comes on standard input, which an agent's client may leave open without ever writing to it."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return ''
+    # A shell pipes through a pipe or a file, and never through a socket.
+    if seconds and not any(kind(os.fstat(sys.stdin.fileno()).st_mode) for kind in (stat.S_ISFIFO, stat.S_ISREG)):
+        return ''
+    if not select.select([sys.stdin], [], [], seconds)[0]:
+        print(f'Nothing came on standard input within {seconds:g} seconds, so the question goes without it.', file=sys.stderr)
+        return ''
+    # More than any question may hold.
+    return sys.stdin.buffer.read(2_000_000).decode('utf-8', errors='replace')
+
+
 def ask(settings_path: Path, folder: Path, options: argparse.Namespace) -> int:
     from second_opinion import opinions
-    if options.file:
-        question = options.file.expanduser().read_text(encoding='utf-8')
-    else:
-        question = options.question or ('' if sys.stdin.isatty() else sys.stdin.read())
-    good, text = opinions(Settings(settings_path), folder, options.who, question, {'model': options.model, 'effort': options.effort}, options.timeout)
-    print(text)
-    return 0 if good else 1
+    texts = [options.question or '', options.file.expanduser().read_text(encoding='utf-8', errors='replace') if options.file else '']
+    texts.append(piped(INPUT_SECONDS if ''.join(texts).strip() else None))
+    question = '\n\n'.join(text.strip('\n') for text in texts if text.strip())
+    given = {'model': options.model, 'effort': options.effort}
+    return 0 if opinions(Settings(settings_path), folder, options.who, question, given, options.timeout, lambda text: print(text, flush=True)) else 1
 
 
 def installation() -> dict:
@@ -330,7 +381,7 @@ def parser() -> argparse.ArgumentParser:
     project.add_argument('--brief', action='store_true', help=argparse.SUPPRESS)
     opinion = command('ask', 'Ask Claude, Codex or both for a second opinion.')
     opinion.add_argument('who', choices=['claude', 'codex', 'both'])
-    opinion.add_argument('question', nargs='?', help='The question. By default it is read from standard input.')
+    opinion.add_argument('question', nargs='?', help='The question. What is piped in goes with it.')
     opinion.add_argument('--file', type=Path, help='Read the question from a file.')
     opinion.add_argument('--model')
     opinion.add_argument('--effort', choices=['low', 'medium', 'high', 'xhigh', 'max'])

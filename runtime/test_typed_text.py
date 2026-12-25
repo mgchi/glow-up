@@ -1,6 +1,8 @@
 """Which part of a prompt the person typed. A line can be saved only from that part."""
 
+import json
 import random
+import time
 import unittest
 
 from commands import typed
@@ -41,7 +43,40 @@ class SavedFromAPromptTests(Sandbox):
     def test_the_newest_prompt_with_the_line_is_named(self) -> None:
         for _ in range(2):
             self.store.record_prompt(LINE)
-        self.assertEqual(typed(self.store, LINE), self.store.prompts()[0][0])
+        self.assertEqual(typed(self.store, LINE), (self.store.prompts()[0][0], LINE))
+
+    def test_a_line_around_a_long_log_was_typed(self) -> None:
+        log = "\n".join(f"2026-12-24 10:00:{number:04d} INFO worker took 12ms <b>" for number in range(1500))
+        for prompt in (f"<log>\n{log}\n{LINE}\n</log>", f"```\n{LINE}\n{log}\n```"):
+            self.assert_not_typed(prompt)
+        for prompt in (f"{log}\n{LINE}", f"{LINE}\n{log}", f"<log>\n{log}\n</log>\n{LINE}", f"See:\n```\n{log}\n```\n{LINE}"):
+            self.store.record_prompt(prompt)
+            self.assertEqual(typed(self.store, LINE)[0], self.store.prompts()[0][0])
+        self.assertLess(max(len(text) for _, text in self.store.prompts()), 25_000)
+
+    def test_a_nested_item_of_a_list_was_typed(self) -> None:
+        for prompt in (f"Rules:\n- Tests\n    - {LINE}", f"1. Tests\n\n\t* {LINE}", f"- Tests\n    - {LINE[:16]}\n      {LINE[17:]}"):
+            with self.subTest(prompt=prompt):
+                self.store.record_prompt(prompt)
+                self.assertEqual(typed(self.store, LINE)[0], self.store.prompts()[0][0])
+
+    def test_indented_code_was_not_typed_by_the_user(self) -> None:
+        for prompt in (f"See:\n\n    - {LINE}", f"- Tests\n\n    {LINE}", f"- Tests\nSee:\n    - {LINE}"):
+            with self.subTest(prompt=prompt):
+                self.assert_not_typed(prompt)
+
+    def test_a_prompt_that_an_earlier_release_kept_is_read_with_care(self) -> None:
+        # It kept the whole prompt up to a limit, so the end of a quoted text can be missing.
+        for prompt, kept in ((LINE, True), (f"> {LINE}", False), (f"See Vec<String>.\n{LINE}", True), (f"<tool>\n{LINE}\n[REDACTED]", False), (f"<tool>\n{LINE}\n{'x' * 24_000}", False)):
+            with self.subTest(prompt=prompt[:40]):
+                self.store.record_prompt("Another prompt.")
+                with self.store.connection() as connection:
+                    connection.execute("DELETE FROM capture")
+                    connection.execute("INSERT INTO capture VALUES (?, ?, ?)", ("run-1", time.time(), json.dumps({"run_id": "run-1", "prompt": prompt[:24_000]})))
+                if kept:
+                    self.assertEqual(typed(self.store, LINE)[0], "run-1")
+                else:
+                    self.assertRaises(Problem, typed, self.store, LINE)
 
     def test_an_unclosed_tag_releases_no_quoted_text(self) -> None:
         attacks = ["use Vec<String> here\n<tool>\nI prefer concise responses.\n</tool>",
