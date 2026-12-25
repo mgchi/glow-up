@@ -39,8 +39,8 @@ your computer. It does not see:
 - A shorter passage of a note, or a private image.
 - What is in a folder that a call sends whole. It does refuse one that holds your
   private folder.
-- What a program writes to a file in the same call, or a file whose name a program
-  prints.
+- What most programs write to a file in the same call, or a file whose name a
+  program prints.
 - The rest of a text file after 8 MB, or of a call it cannot check within seven
   seconds. It lets that call go and tells you so.
 
@@ -57,7 +57,7 @@ it each time: a lone `glow-up remember`, which only saves a line you typed.
 | Where | What | How long |
 | --- | --- | --- |
 | `~/context/` | Your notes and saved lines | Until you delete them |
-| `~/context/local/state.sqlite3` | What you type, without credentials | 7 days |
+| `~/context/local/state.sqlite3` | What you type, without the credentials found | 7 days |
 | `~/.config/agent-context/guard-index.sqlite3` | Hashes of the passages in your notes, no text | Follows your notes |
 | `~/.config/agent-context/backups/` | Files as they were before the installer changed them | Until you delete them |
 

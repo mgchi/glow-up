@@ -22,6 +22,7 @@ SCRIPTS = (
     'cd one | cd two; rec a; cd one | cat; rec b; cd two & wait; rec c',
     'pushd one >/dev/null; rec a; pushd ../two >/dev/null; rec b; popd >/dev/null; rec c',
     'case two in one) cd one;; two) cd two; rec a;; esac; rec b',
+    'if true; then go() { cd ..; }; else go() { cd; }; fi; cd one; go; rec a; go() { rec b; cd ../two; }; cd one; go; rec c',
     'say() { rec "$1" "$2"; }; say a "b c"; cd one; say d e; function tell { (cd ../two; rec "$*"); }; tell f; rec g',
     'cd one; cd "$(pwd)/deep"; rec "$(pwd)"; cd "$(git rev-parse --show-toplevel)"; rec a',
     'cd "$PWD/one"; rec a; where=deep; cd "$where"; rec b "$PWD"; cd ~; rec c',

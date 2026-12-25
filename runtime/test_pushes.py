@@ -4,6 +4,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+import commits
 from test_commits import CREDENTIAL, WORDS, CommitTests
 from test_support import PASSAGE, TOKEN, git
 
@@ -104,6 +105,22 @@ class PushTests(CommitTests):
         self.assert_goes('git push', 'git push origin main')
         self.assert_stopped(WORDS, 'git push origin side', 'git push origin +side:main', 'git push origin side:refs/heads/x', 'git push origin main side', 'git push --all', 'git push --mirror', 'git push origin v1', 'git push --tags')
 
+    def test_a_pattern_stands_for_branches_or_for_tags(self) -> None:
+        branches, tags = ("git push origin 'refs/heads/*'", "git push origin '+refs/heads/*:refs/heads/*'"), ("git push origin 'refs/tags/*'", "git push origin 'refs/tags/*:refs/tags/*'")
+        git(self.app, 'checkout', '-qb', 'side')
+        self.write(self.app / 'fresh.md', PASSAGE)
+        self.commit_all('Holds the words')
+        git(self.app, 'checkout', '-q', 'main')
+        # A lone colon stands for the branches that both sides have.
+        self.assert_goes(*tags, 'git push origin :')
+        self.assert_stopped(WORDS, *branches, "git push origin 'refs/*'")
+        git(self.app, 'tag', 'v1', 'side')
+        git(self.app, 'branch', '-qD', 'side')
+        self.assert_goes(*branches)
+        self.assert_stopped(WORDS, *tags, "git push origin 'refs/*'")
+        git(self.app, 'merge', '-q', 'v1')
+        self.assert_stopped(WORDS, 'git push origin :', 'git push origin +:')
+
     def test_a_push_that_sends_no_commit_or_only_others(self) -> None:
         git(self.app, 'branch', 'side')
         git(self.app, 'tag', 'v0')
@@ -112,7 +129,14 @@ class PushTests(CommitTests):
         self.assert_goes('git push origin --delete old', 'git push -d origin old', 'git push origin :old', 'git push --dry-run', 'git push -n origin main', 'git push origin v0', 'git push origin side', 'git push origin side:other refs/tags/v0')
         self.assert_stopped(WORDS, 'git checkout -B side && git push origin side', 'git branch -f side && git push origin side', 'git tag -f v0 && git push -f origin v0', "git push origin 'refs/heads/*'",
                             'gh repo create x -d Notes --private --source . --push')
-        self.assert_stopped(WORDS, 'git push origin', 'git push origin main', 'git push origin side main', 'git push origin side HEAD', 'git push origin side "$BRANCH"', 'git push -o ci.skip origin main', 'git push origin new', 'git push origin @:side')
+        self.assert_stopped(WORDS, '[ -n "$1" ] && DRY=--dry-run; git push $DRY origin main', 'git push origin', 'git push origin main', 'git push origin side main', 'git push origin side HEAD', 'git push origin side "$BRANCH"', 'git push -o ci.skip origin main', 'git push origin new', 'git push origin @:side')
+
+    def test_a_push_is_checked_once_in_a_call(self) -> None:
+        with patch.object(commits, 'output', side_effect=commits.output) as asked:
+            self.assert_goes('git push origin main')
+            once = asked.call_count
+            self.assert_goes('; '.join(['git push origin main'] * 50))
+            self.assertLessEqual(asked.call_count, 3 * once)
 
     def test_the_message_of_a_commit(self) -> None:
         self.write(self.app / 'tracked.md', 'My own notes, with one more line.\n')

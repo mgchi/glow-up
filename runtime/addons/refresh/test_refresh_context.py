@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from addons.refresh.refresh_context import (
-    FOLDERS, ROOT_FILES, AgentFailure, AgentResult, Document, GithubSnapshot, Permissions, PermissionSettings,
+    FOLDERS, ROOT_FILES, AgentFailure, AgentResult, Document, Permissions, PermissionSettings,
     RefreshState, Snapshot, SourceHealth, SourceManifest, SourceStatus, Transaction,
     allowed_document, apply_snapshot, connections, digest, github_history, github_snapshot, local_references,
     faults, main, publish, recover, refresh, retain_meetings, run_agent, save_model, staged_digest,
@@ -248,8 +248,8 @@ class RefreshTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
         with patch("addons.refresh.refresh_context.command", side_effect=gh) as command:
             result = github_snapshot(1000, "example/project", "reader", until=2000, inventory_limit=120)
-            self.assertEqual(len(result.mine), 120)
-            self.assertEqual(len(result.review_requested), 120)
+            self.assertEqual(len(result["mine"]), 120)
+            self.assertEqual(len(result["review_requested"]), 120)
             self.assertIn("121", command.call_args_list[0].args[0])
             with self.assertRaisesRegex(ValueError, "inventory exceeds"):
                 github_snapshot(1000, "example/project", "reader", until=2000, inventory_limit=119)
@@ -270,7 +270,7 @@ class RefreshTests(unittest.TestCase):
                                 started=started, since=started - 3600, mode="incremental")
         save_model(self.root / "local/refresh/success.json", previous)
         atomic_text(self.tools / "prompt.md", "Refresh these files.")
-        github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
+        github = dict(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
         with patch("addons.refresh.refresh_context.github_snapshot", return_value=github), patch("addons.refresh.refresh_context.run_agent", side_effect=ValueError("provider unavailable")) as agent:
             with self.assertRaisesRegex(ValueError, "provider unavailable"):
                 refresh(self.root, self.tools, False)
@@ -315,7 +315,7 @@ class RefreshTests(unittest.TestCase):
             self.assertNotIn("\nnotion: ", prompt)
             atomic_text(stage / "source-status.json", '{"private_field":"synthetic diagnostic"}')
             return AgentResult(subtype="success", is_error=False)
-        github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
+        github = dict(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
         with patch("addons.refresh.refresh_context.github_snapshot", return_value=github), patch("addons.refresh.refresh_context.run_agent", side_effect=invalid):
             with self.assertRaisesRegex(ValueError, "manifest is malformed"):
                 refresh(root, self.tools, False, config=config)
@@ -389,7 +389,7 @@ class RefreshTests(unittest.TestCase):
         save_model(self.root / "local/refresh/success.json", previous)
         config = RefreshSettings(sources={name: {"enabled": False} for name in ("granola", "linear", "slack")})
         atomic_text(self.tools / "prompt.md", "Custom project.")
-        github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
+        github = dict(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
         responses = iter(["needs-sign-in", "empty", "empty", "empty"])
         def gather(stage, tools, prompt, *args, **kwargs):
             run_id = prompt.split("Run ID: ")[1].splitlines()[0]
@@ -424,7 +424,7 @@ class RefreshTests(unittest.TestCase):
             else:
                 atomic_text(stage / "decisions.md", repaired)
             return AgentResult(subtype="success", is_error=False, total_cost_usd=1)
-        github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
+        github = dict(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
         for target, value in (("addons.refresh.refresh_context.time.time", now), ("addons.refresh.refresh_context.github_snapshot", github)):
             self.enterContext(patch(target, return_value=value))
         self.enterContext(patch("addons.refresh.refresh_context.run_agent", side_effect=agent))
@@ -487,7 +487,7 @@ class RefreshTests(unittest.TestCase):
                 raise stops
             return AgentResult(subtype="success", is_error=False)
 
-        github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
+        github = dict(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
         with patch("addons.refresh.refresh_context.time.time", return_value=now), patch("addons.refresh.refresh_context.github_snapshot", return_value=github), \
                 patch("addons.refresh.refresh_context.run_agent", side_effect=gather):
             refresh(self.root, self.tools, False, config=config)
@@ -1021,7 +1021,7 @@ class RefreshTests(unittest.TestCase):
             save_model(stage / "source-status.json", manifest)
             return AgentResult(subtype="success", is_error=False)
 
-        github = GithubSnapshot(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
+        github = dict(mine=[], review_requested=[], involving_user=[], merged_in_window=[], other_open=[])
         with patch("addons.refresh.refresh_context.github_snapshot", return_value=github), patch("addons.refresh.refresh_context.run_agent", side_effect=expired):
             refresh(root, self.tools, False)
         self.assertEqual((root / "brief.md").read_text(), "# Brief\nOld brief\nNew from the others.\n")

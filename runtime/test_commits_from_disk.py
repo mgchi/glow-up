@@ -113,6 +113,10 @@ class UnstagedTests(CommitTests):
         self.write(self.app / 'aside/note.md', PASSAGE)
         self.assert_goes('git add -A && git commit -m Public')
         self.assert_stopped(WORDS, 'git add -f aside && git commit -m Public', 'git add --force aside; git commit -m Public', 'git stage --force aside/note.md && git commit -m Public')
+        copy = self.write(self.home / 'copy.md', PASSAGE)
+        for write in (f"echo '{PASSAGE}' > aside/more.md", f'cp {copy} aside/more.md', f"mkdir -p aside/x y && echo '{PASSAGE}' > 'aside/x/two words.md'"):
+            self.assert_goes(f'{write}; git add -A && git commit -m Public', f'{write}; git add -f folder; git add -A && git commit -m Public')
+            self.assert_stopped(WORDS, f'{write}; git add -f aside && git commit -m Public', f"{write}; echo '{PASSAGE}' > beside.md; git add -A && git commit -m Public")
 
     def test_a_repository_that_the_call_makes(self) -> None:
         new = self.home / 'new'
@@ -137,6 +141,37 @@ class UnstagedTests(CommitTests):
                 self.assert_stopped(CREDENTIAL, f'{start}; {ways.format(TOKEN)}')
                 self.assert_goes(f'{start}; {ways.format("My own notes.")}')
             self.assert_stopped(WORDS, f'{start} && cp {copy} . && git add -A && git commit -m Public')
+
+    def test_what_lies_beside_a_repository_that_the_call_makes(self) -> None:
+        work = self.home / 'work'
+        self.write(work / 'loose.txt', TOKEN)
+        for make in ('git init -q new; cd new', 'git init -q -b main new; cd new', 'mkdir new; cd new; git init -q', 'mkdir new; git -C new init -q; cd new', 'git clone -q ~/wiki.git new; cd new',
+                     'git clone https://example.invalid/x/new.git; cd new', 'git clone --depth 1 git@example.invalid:x/new; cd new', 'gh repo clone x/new; cd new', 'git worktree add -b new new main; cd new'):
+            self.assert_goes(f'{make}; echo mine > notes.md; git add -A; git commit -m Public', cwd=work)
+            self.assert_stopped(CREDENTIAL, f'{make}; echo {TOKEN} > notes.md; git add -A; git commit -m Public', cwd=work)
+
+    def test_a_folder_of_a_repository_that_the_call_makes(self) -> None:
+        self.stage('fresh.md')
+        self.write(self.app / 'more.md', TOKEN)
+        self.assert_stopped(WORDS, 'mkdir docs && cd docs && git commit -m Public')
+        # A repository of its own takes nothing of the one around it.
+        for make in ('mkdir own && cd own && git init -q', 'git clone -q ~/wiki.git own && cd own', 'git init -q folder && cd folder', 'cd folder && git init'):
+            self.assert_goes(f'{make} && echo mine > notes.md && git add -A && git commit -m Public && git push -u origin main')
+            self.assert_stopped(CREDENTIAL, f'{make} && echo {TOKEN} > notes.md && git add -A && git commit -m Public')
+
+    def test_a_repository_around_the_one_that_is_there_changes_nothing(self) -> None:
+        self.stage('fresh.md')
+        for make in ('git init -q ..', 'git clone -q ~/wiki.git ..', 'git worktree add -q .. -b side'):
+            self.assert_stopped(WORDS, f'{make}; git commit -m Public', f'{make}; cd folder; git commit -m Public')
+        # Only `init` makes one in a folder that holds files.
+        self.assert_stopped(WORDS, 'git clone -q ~/wiki.git folder; cd folder; git commit -m Public', 'git worktree add folder; cd folder && git commit -m Public')
+        (self.app / 'empty').mkdir()
+        self.assert_goes('git clone -q ~/wiki.git empty; cd empty; git commit -m Public', 'git init -q folder; cd folder; git commit -m Public')
+
+    def test_many_folders_that_are_not_there_ask_git_once(self) -> None:
+        with patch.object(commits, 'output', side_effect=commits.output) as asked:
+            self.assert_goes('\n'.join(f'cd missing{number} && git commit -m Public' for number in range(200)))
+            self.assertLess(asked.call_count, 20)
 
     def test_a_file_is_checked_once_for_all_commits_of_a_call(self) -> None:
         self.write(self.app / 'folder/new.md', 'My own new notes.\n')

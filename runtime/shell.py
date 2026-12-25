@@ -48,10 +48,10 @@ DEEPEST, SCRIPTS, MOST = 40, 5, 8
 class Word:
     __slots__ = ('value', 'pattern', 'inner')
 
-    def __init__(self, value: str = '', pattern: bool = False, inner: Iterable['Command'] = ()) -> None:
+    def __init__(self, value: str = '', pattern: bool = False, inner: 'list[Command] | None' = None) -> None:
         self.value = value  # Without its quotes.
         self.pattern = pattern  # Whether the shell may put other words in its place, as for `*.md`.
-        self.inner = [*inner]  # The commands in it, whose output it takes.
+        self.inner = [] if inner is None else inner  # The commands in it, whose output it takes. Its parts share them.
 
 
 class Command:
@@ -298,7 +298,7 @@ class Shell:
         self.runs: list[Command] = []  # Every command, each one after the commands inside its words.
         self.values: dict[str, list[Word]] = {}  # All that the script gives each variable.
         self.lists: dict[str, list[Word]] = {}  # The words of each array, and of `$@` in a function.
-        self.functions: dict[str, Command] = {}
+        self.functions: dict[str, list[Command]] = {}  # One may have another body in each branch.
         self.known_values: dict[tuple[str, str, int], list[str]] = {}  # What those stand for, until the script sets another one.
         self.asked: set[str] = set()
         self.walked: set[tuple] = set()
@@ -308,7 +308,7 @@ class Shell:
         self.left: list[str] = []  # Where a function ended with a `return`.
         self.room, self.turns = 60_000 + 2 * len(script), 20  # How many characters of scripts it still reads, and how often it goes through a loop again.
         self.walk(Reader(script).commands(), [folder])
-        for function in [*self.functions.values()]:
+        for function in [function for bodies in self.functions.values() for function in bodies]:
             if not function.folders:
                 # Something else may call it, such as a `trap`.
                 self.walk(function.group, self.been)
@@ -350,7 +350,7 @@ class Shell:
     def run(self, command: Command, here: list[str]) -> tuple[list[str], list[str]]:
         """Note a command and all that runs inside it, and say where the shell is when it worked and when it did not."""
         if command.body:
-            self.functions[command.name] = command
+            self.functions[command.name] = [*dict.fromkeys((*self.functions.get(command.name, ()), command))][:MOST]
             return here, here
         # In the next turn of a loop it is the same command, maybe in another folder.
         first = not command.folders
@@ -373,12 +373,12 @@ class Shell:
         plain = [word for word in words if word.value[:1] != '-']
         if program == 'tee' and first:
             command.writes, command.words = [*command.writes, *plain], []
+        elif program in ('cp', 'mv') and first and len(plain) > 1:
+            *command.words, target = plain
+            command.writes += [target, *(Word(f'{target.value}/{os.path.basename(word.value)}') for word in plain[:-1][:50])]
         for word in command.writes:
             self.note(word, command)
-        if program in ('cp', 'mv') and len(plain) > 1:
-            for word in (plain[-1], *(Word(f'{plain[-1].value}/{os.path.basename(word.value)}') for word in plain[:-1][:50])):
-                self.note(word, command)
-        elif program in ('mapfile', 'read', 'readarray') and first:
+        if program in ('mapfile', 'read', 'readarray') and first:
             source = command
             while source.parent and not (source.given or source.reads or source.source):
                 source = source.parent
@@ -476,7 +476,11 @@ class Shell:
         found = []
         for script, words in self.scripts_of(command):
             self.room -= len(script)
-            found += Reader(script, names=None if words is None else self.called(script, words)).commands() if self.room > 0 else []
+            if self.room > 0:
+                # A function with another body in each branch goes on like a `case`.
+                found += Reader(f';;{script}' if found else script, names=None if words is None else self.called(script, words)).commands()
+                for function in self.functions.get(command.program, ()):
+                    function.folders = command.folders
         return found
 
     def scripts_of(self, command: Command) -> list[tuple[str, list[Word] | None]]:
@@ -484,8 +488,7 @@ class Shell:
         words, program = command.words, command.program
         plain = [word for word in words if word.value[:1] != '-']
         if program in self.functions:
-            self.functions[program].folders = command.folders
-            return [(self.functions[program].body, words)]
+            return [(function.body, words) for function in self.functions[program]]
         if program == 'eval':
             return [(script, None) for script in self.filled(words)]
         if program not in SHELLS and program not in ('source', '.'):
@@ -500,7 +503,7 @@ class Shell:
         self.calls += 1
         names = {'@': f'argv_{self.calls}', '*': f'all_{self.calls}'}
         self.lists[names['@']], self.values[names['@']] = words, words[:50]
-        self.values[names['*']] = [Word(' '.join(word.value for word in words), False, [one for word in words for one in word.inner])]
+        self.values[names['*']] = [Word(' '.join(word.value for word in words), False, [one for inner in {id(word.inner): word.inner for word in words}.values() for one in inner])]
         for declared in LOCAL.findall(script):
             names.update((name, f'{name}_{self.calls}') for name in re.findall(r'[^\S\n](\w+)', declared))
         for at in range(1, 10):
@@ -538,6 +541,8 @@ class Shell:
                 # An array stands for each of its words.
                 items = [item for one in word.inner for item in (*one.before, one.main, *one.words) if item]
                 self.lists[name] = [*self.lists.get(name, ()), *items][:1000]
+            else:
+                self.lists.pop(name, None)
             self.values[name] = [*self.values.get(name, ()), *items][:50]
         self.known_values.clear()
 

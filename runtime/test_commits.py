@@ -140,6 +140,12 @@ class StagedTests(CommitTests):
         self.stage('fresh.txt')
         self.assert_stopped(f'{WORDS} note.md, which is private, in fresh.txt', 'git commit -m Public')
 
+    def test_a_repository_whose_files_lie_elsewhere(self) -> None:
+        self.stage('fresh.md')
+        (self.home / 'elsewhere').mkdir()
+        git(self.app, 'config', 'core.worktree', self.home / 'elsewhere')
+        self.assert_stopped(WORDS, 'git commit -m Public', self.there + ' -m Public', 'cd folder && git commit -m Public')
+
     def test_a_link_adds_the_path_it_leads_to(self) -> None:
         # Git stores that path, and nothing of the file or folder.
         for target in (self.context / 'note.md', self.context, 'missing.md'):

@@ -142,21 +142,6 @@ class MCPConfig(BaseModel):
     mcpServers: dict[str, JsonValue] = Field(default_factory=dict)
 
 
-class AgentSpec(BaseModel):
-    description: str
-    prompt: str
-    tools: list[str]
-    model: str = "sonnet"
-
-
-class GithubSnapshot(BaseModel):
-    mine: list[JsonValue]
-    review_requested: list[JsonValue]
-    involving_user: list[JsonValue]
-    merged_in_window: list[JsonValue]
-    other_open: list[JsonValue]
-
-
 def digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -503,12 +488,8 @@ def publish(root: Path, before: Snapshot, staged: Snapshot, run_id: str, receipt
             raise
 
 
-def command(args: list[str], *, cwd: Path | None = None, check: bool = True,
-            env: dict[str, str] | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
-    if check and result.returncode:
-        raise ValueError(f"Source command failed (exit {result.returncode}).")
-    return result
+def command(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
 
 
 def utc_stamp(seconds: float) -> str:
@@ -516,10 +497,9 @@ def utc_stamp(seconds: float) -> str:
 
 
 def github_rows(args: list[str], limit: int) -> list[dict]:
-    result = command(["gh", *args, "--limit", str(limit)], check=False)
+    result = command(["gh", *args, "--limit", str(limit)])
     if result.returncode:
-        diagnostic = result.stderr.lower()
-        auth = any(token in diagnostic for token in ("http 401", "bad credentials", "gh auth login", "not logged"))
+        auth = any(token in result.stderr.lower() for token in ("http 401", "bad credentials", "gh auth login", "not logged"))
         raise SourceFailure({"github": "needs-sign-in" if auth else "unavailable"}, "GitHub request failed.")
     rows = json.loads(result.stdout)
     if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("number"), int) for row in rows):
@@ -536,11 +516,9 @@ def github_history(repo: str, user: str, start: int, end: int, *, merged: bool) 
         lower, upper = pending.pop()
         interval = f"{utc_stamp(lower)}..{utc_stamp(upper)}"
         if merged:
-            query = ["pr", "list", "-R", repo, "--state", "merged", "--search", f"merged:{interval}",
-                     "--json", "number,title,url,author,mergedAt"]
+            query = ["pr", "list", "-R", repo, "--state", "merged", "--search", f"merged:{interval}", "--json", "number,title,url,author,mergedAt"]
         else:
-            query = ["search", "prs", "--repo", repo, "--involves", user, "--updated", interval,
-                     "--json", "number,title,url,author,state,updatedAt"]
+            query = ["search", "prs", "--repo", repo, "--involves", user, "--updated", interval, "--json", "number,title,url,author,state,updatedAt"]
         page = github_rows(query, 1000)
         if len(page) < 1000:
             records.update((row["number"], row) for row in page)
@@ -556,7 +534,7 @@ def github_history(repo: str, user: str, start: int, end: int, *, merged: bool) 
     raise SourceFailure({"github": "truncated"}, "GitHub history exceeds one collection budget.")
 
 
-def github_snapshot(since: float, repo: str, user: str, *, until: float, inventory_limit: int) -> GithubSnapshot:
+def github_snapshot(since: float, repo: str, user: str, *, until: float, inventory_limit: int) -> dict[str, list[dict]]:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) or not re.fullmatch(r"[A-Za-z0-9-]+", user):
         raise SourceFailure({"github": "unavailable"}, "Configure the GitHub repository and user.")
     # gh pages this unfiltered inventory. Request one extra to distinguish
@@ -567,21 +545,18 @@ def github_snapshot(since: float, repo: str, user: str, *, until: float, invento
         raise SourceFailure({"github": "truncated"}, "GitHub open inventory exceeds the configured limit.")
     mine = [row for row in opened if (row.get("author") or {}).get("login", "").casefold() == user.casefold()]
     requested = [row for row in opened if any(r.get("login", "").casefold() == user.casefold() for r in row.get("reviewRequests", []))]
-    return GithubSnapshot(mine=mine, review_requested=requested, other_open=opened,
-                          involving_user=github_history(repo, user, int(since), int(until), merged=False),
-                          merged_in_window=github_history(repo, user, int(since), int(until), merged=True))
+    return {"mine": mine, "review_requested": requested, "involving_user": github_history(repo, user, int(since), int(until), merged=False),
+            "merged_in_window": github_history(repo, user, int(since), int(until), merged=True), "other_open": opened}
 
 
 def agents(tools_root: Path, permissions: Permissions, servers: dict[SourceName, str], model: str) -> str:
     common = (tools_root / "agents/common.md").read_text()
-    specs: dict[str, AgentSpec] = {}
-    for name, server in servers.items():
-        specs[f"{name}-gatherer"] = AgentSpec(
-            description=f"Read {name} for dated, linked facts and report source coverage.", model=model,
-            prompt=common + "\n" + (tools_root / f"agents/{name}.md").read_text(),
-            tools=[tool for tool in permissions.allow if tool.startswith(f"mcp__{server}__")],
-        )
-    return json.dumps({name: item.model_dump() for name, item in specs.items()})
+    return json.dumps({f"{name}-gatherer": {
+        "description": f"Read {name} for dated, linked facts and report source coverage.",
+        "prompt": common + "\n" + (tools_root / f"agents/{name}.md").read_text(),
+        "tools": [tool for tool in permissions.allow if tool.startswith(f"mcp__{server}__")],
+        "model": model,
+    } for name, server in servers.items()})
 
 
 def settings_for_stage(source: PermissionSettings, stage: Path) -> PermissionSettings:
@@ -605,12 +580,10 @@ def connections(tools_root: Path, config: RefreshSettings) -> Connections:
         permissions = PermissionSettings.model_validate({"permissions": config.permissions}).model_copy(deep=True)
     elif path.exists():
         permissions = PermissionSettings.model_validate_json(path.read_text())
-    wanted = config.servers()
     configured = MCPConfig()
-    if wanted:
-        with contextlib.suppress(OSError, ValueError):  # Each affected source will be marked unavailable.
-            configured = MCPConfig.model_validate_json((Path.home() / ".claude.json").read_text())
-    available = {name: server for name, server in wanted.items() if server in configured.mcpServers
+    with contextlib.suppress(OSError, ValueError):  # Each affected source will be marked unavailable.
+        configured = MCPConfig.model_validate_json((Path.home() / ".claude.json").read_text())
+    available = {name: server for name, server in config.servers().items() if server in configured.mcpServers
                  and any(tool.startswith(f"mcp__{server}__") for tool in permissions.permissions.allow)}
     prefixes = tuple(f"mcp__{server}__" for server in available.values())
     permissions.permissions.allow = [rule for rule in permissions.permissions.allow if rule.startswith(prefixes)]
@@ -796,9 +769,8 @@ def assemble_digest(before: Snapshot, staged: Snapshot, outcomes: dict[SourceNam
     return Snapshot(documents=documents), broken, sorted((earlier.keys() | docs.keys()) - staying)
 
 
-def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSettings | None = None,
-            github_repo: str = "", github_user: str = "") -> None:
-    config = config or RefreshSettings(github_repo=github_repo, github_user=github_user)
+def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSettings | None = None) -> None:
+    config = config or RefreshSettings()
     enabled = config.enabled_sources()
     if not enabled:
         print("Context refresh skipped: no sources enabled.")
@@ -815,7 +787,7 @@ def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSet
         if previous and not previous.sources:
             legacy = previous.started or previous.since or max(0, previous.completed - 5400)
         elif not previous and not attempt and (root / ".git").exists():
-            value = command(["git", "-C", str(root), "log", "-1", "--format=%ct", "--grep=^refresh:"], check=False).stdout.strip()
+            value = command(["git", "-C", str(root), "log", "-1", "--format=%ct", "--grep=^refresh:"]).stdout.strip()
             legacy = max(0, float(value) - 5400) if value.isdigit() else 0
         sources, windows = source_windows(config, started, previous, attempt, legacy, bootstrap)
         mode = "bootstrap" if bootstrap or not (previous or legacy) else "incremental"
@@ -847,7 +819,7 @@ def refresh(root: Path, tools_root: Path, bootstrap: bool, *, config: RefreshSet
                         lower, upper = windows["github"]
                         github = github_snapshot(lower, config.github_repo, config.github_user, until=upper,
                                                  inventory_limit=config.github_inventory_limit)
-                        save_model(stage / ".cache/github.json", github)
+                        atomic_text(stage / ".cache/github.json", json.dumps(github, indent=2, ensure_ascii=False) + "\n")
                         available.add("github")
                     except SourceFailure as error:
                         sources["github"].status = error.outcomes["github"]
