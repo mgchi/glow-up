@@ -104,6 +104,16 @@ class PushTests(CommitTests):
         self.assert_goes('git push', 'git push origin main')
         self.assert_stopped(WORDS, 'git push origin side', 'git push origin +side:main', 'git push origin side:refs/heads/x', 'git push origin main side', 'git push --all', 'git push --mirror', 'git push origin v1', 'git push --tags')
 
+    def test_a_push_that_sends_no_commit_or_only_others(self) -> None:
+        git(self.app, 'branch', 'side')
+        git(self.app, 'tag', 'v0')
+        self.write(self.app / 'fresh.md', PASSAGE)
+        self.commit_all('Holds the words')
+        self.assert_goes('git push origin --delete old', 'git push -d origin old', 'git push origin :old', 'git push --dry-run', 'git push -n origin main', 'git push origin v0', 'git push origin side', 'git push origin side:other refs/tags/v0')
+        self.assert_stopped(WORDS, 'git checkout -B side && git push origin side', 'git branch -f side && git push origin side', 'git tag -f v0 && git push -f origin v0', "git push origin 'refs/heads/*'",
+                            'gh repo create x -d Notes --private --source . --push')
+        self.assert_stopped(WORDS, 'git push origin', 'git push origin main', 'git push origin side main', 'git push origin side HEAD', 'git push origin side "$BRANCH"', 'git push -o ci.skip origin main', 'git push origin new', 'git push origin @:side')
+
     def test_the_message_of_a_commit(self) -> None:
         self.write(self.app / 'tracked.md', 'My own notes, with one more line.\n')
         self.commit_all(f'Notes\n\n{PASSAGE}')
@@ -151,6 +161,7 @@ class PushTests(CommitTests):
             git(self.app, 'tag', '-a', name, '-m', text)
         self.assert_stopped('The message of refs/tags/v1, which this push would send,', 'git push origin v1', 'git push origin refs/tags/v1')
         self.assert_stopped('The message of refs/tags/v2, which this push would send,', 'git push origin v2')
+        self.assert_stopped('which this push would send,', 'git push --tags', 'git push --follow-tags', 'git push --mirror', "git push origin 'refs/tags/*'")
         self.assert_goes('git push', 'git push origin main')
 
     def test_only_the_repository_that_it_runs_in(self) -> None:
@@ -162,6 +173,7 @@ class PushTests(CommitTests):
             self.commit_all('A page', self.home / 'code' / name)
         self.assert_goes('cd ../site && git push', 'git -C ../site push', 'git -C .. -C site push', 'git --git-dir=../site/.git push', '(cd ../site; git push -u origin main)', 'gh repo create site --public --source=../site --push')
         self.assert_stopped(WORDS, 'cd ../site && git pull; cd ../my-app && git push', '(cd ../site && make) && git push', 'cd ../site || git push', f'cd ../site; git --git-dir={self.app}/.git push',
+                            'for name in ../site ../my-app; do git -C "$name" push -q; done', 'for name in site my-app; do (cd ../$name && git push); done',
                             'cd ../site && gh repo create my-app --public --source ../my-app --push', 'cd ../site && gh repo create my-app --public --source=../my-app --push', 'cd "$SOMEWHERE" && git push')
         self.assert_stopped(WORDS, 'cd code/my-app && git push', 'git -C code/my-app push', cwd=self.home)
 
@@ -208,6 +220,14 @@ class PrivateRepositoryTests(CommitTests):
         git(self.context, 'remote', 'set-url', '--push', 'origin', 'https://example.invalid/public-notes.git')
         self.assert_stopped(refused, 'git push', cwd=self.context)
         self.assert_stopped(refused, f'git -C {self.context} push', f'cd {self.context} && git push')
+
+    def test_a_new_place_is_private_too(self) -> None:
+        self.commit_all('Notes', self.context)
+        new = self.context / 'new'
+        new.mkdir()
+        for cwd, start in ((self.context, ''), (new, 'git init -q && git add -A && git commit -qm Notes && ')):
+            self.assert_stopped('which is private', f'{start}gh repo create notes --public --source . --push', cwd=cwd)
+            self.assert_stopped('may go only to a GitHub repository that `gh` confirms is private', f'{start}git remote add public https://example.invalid/notes.git && git push public main', f'{start}git push https://example.invalid/notes.git main', cwd=cwd)
 
     def test_a_private_folder_of_another_repository_is_not_one(self) -> None:
         self.configure(project={'privacy_roots': [str(self.app / 'folder')]})

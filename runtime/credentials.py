@@ -29,6 +29,8 @@ PUBLIC = re.compile(r'(?:PUBLIC|VITE|REACT_APP|GATSBY)_\w*$')
 SAMPLE = re.compile(r'(?i)\A[^:]*://[^\s/:@]*:(?:(?:my|your)?[_-]?(?:pass(?:word|wd)?|pwd|secret|postgres(?:ql)?|mysql|admin|user(?:name)?)[_-]?\d{0,4}@'
                     r'|[^@]*@(?:localhost|127\.[\d.]+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|db|database|postgres(?:ql)?|mysql|mariadb|mongo(?:db)?|redis'
                     r'|rabbitmq)(?![\w.-]))')
+# A value made of plain words, as in `test-secret-at-least-32-characters-long`.
+WORDS = re.compile(r'[:=]\s*["\']?(?:[a-z]+|[A-Z]+|v?\d{1,4})(?:[-_](?:[a-z]+|[A-Z]+|v?\d{1,4}))+\Z')
 SECRET_NAME = re.compile(r'(?i)(?:key|token|password|secret|credential)(?:$|_)')
 REMOVED = '[REDACTED]'
 
@@ -38,7 +40,8 @@ def found(text: str) -> dict[str, str]:
     values = {kind: {match.group() for match in pattern.finditer(text) if not PUBLIC.search(text, max(0, match.start() - 50), match.start())}
               for kind, pattern in PATTERNS.items()}
     # Of a URL, only what comes before the host can be an example.
-    return {value: kind for kind, all_of_it in values.items() for value in all_of_it if not EXAMPLE.search(value.split('@')[0]) and not SAMPLE.match(value)}
+    return {value: kind for kind, all_of_it in values.items() for value in all_of_it
+            if not EXAMPLE.search(value.split('@')[0]) and not SAMPLE.match(value) and not WORDS.search(value)}
 
 
 def redact(text: str) -> str:

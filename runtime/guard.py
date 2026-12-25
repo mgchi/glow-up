@@ -8,12 +8,13 @@ import re
 import shlex
 import time
 from collections.abc import Iterable, Iterator
-from itertools import islice
+from functools import cache
+from itertools import chain, islice
 from pathlib import Path
 
 import credentials
 from context_store import Problem, Settings
-from shell import MARK, SHELLS, Command, Shell, Word, located
+from shell import MARK, SHELLS, VERBS, Command, Shell, Word, located
 
 SHELL_TOOLS = {'bash', 'exec_command', 'local_shell', 'monitor', 'shell', 'shell_command', 'write_stdin'}
 SENDERS = set('curl wget http https xh aria2c nc ncat netcat socat telnet ftp lftp sftp scp ssh rsync rclone croc wormhole cloudflared ngrok '
@@ -21,18 +22,20 @@ SENDERS = set('curl wget http https xh aria2c nc ncat netcat socat telnet ftp lf
               'netlify wrangler supabase firebase railway mail mailx sendmail msmtp mutt osascript'.split())
 # Another agent's client. It gets a prompt, and a file that a prompt names is not attached to it.
 AGENTS = set('aider claude codex cursor-agent gemini llm opencode'.split())
-INTERPRETER = re.compile(r'python[\d.]*|node|deno|bun|ruby|perl|php|osascript')
+INTERPRETER = re.compile(r'python[\d.]*|node|deno|bun|tsx|ts-node|ruby|perl|php|osascript')
 KNOWN = re.compile('|'.join(map(re.escape, sorted(SENDERS | AGENTS | SHELLS | {'git', 'tee', 'cp', 'mv', 'open'}))) + f'|{INTERPRETER.pattern}')
-# Code that opens a connection.
-CODE = re.compile(r'urlopen|urllib3?\.(?:request|PoolManager)|\brequests\.(?:get|post|put|patch|delete|request|Session)\b|\bhttpx\.|\baiohttp\.|http\.client'
+# Code that opens a connection, or starts a program that does.
+CODE = re.compile(rf'(?:run|call|check_\w+|[Pp]open|system|exec\w*|spawn\w*)\(\s*\[?\s*f?["\'`](?:{"|".join(sorted(SENDERS))})(?![\w-])'
+                  r'|urlopen|urllib3?\.(?:request|PoolManager)|\brequests\.(?:get|post|put|patch|delete|request|Session)\b|\bhttpx\.|\baiohttp\.|http\.client'
                   r'|smtplib|ftplib|paramiko|\bfetch\(|\baxios[.(]|XMLHttpRequest|Net::HTTP|/dev/(?:tcp|udp)/|socket\.create_connection')
 # A word without which a script needs no closer look.
 MAY = re.compile(rf'(?<![\w-])(?:{"|".join(sorted(SENDERS | AGENTS))}|open|commit|push|tag|--continue)(?![\w-])|{CODE.pattern}')
 # What becomes of an option's value: it `stays` on this computer, only `signs` in, or `says` something and names no file. Any other one goes out.
 OPTIONS = {name: role for role, names in {
-    'stays': 'ca-certificate cacert cert config cookie-jar dump-header env-file exclude exclude-from identity-file ignore ignore-file key kubeconfig netrc-file '
+    'stays': 'ca-certificate cacert cert config cookie-jar dump-header env-file env-file-if-exists exclude exclude-from identity-file ignore ignore-file key kubeconfig netrc-file '
              'output output-dir output-document profile project region rsh',
-    'signs': 'api-key build-env-vars-file cookie env-vars-file environment header key-file oauth2-bearer password proxy-user token user',
+    'signs': 'access-token api-key auth-token build-env-vars-file cert-key cookie env-vars-file environment header key-file oauth2-bearer password private-key '
+             'proxy-user ssh-key-file token user',
     'says': 'description jq label message notes query search subject template title'}.items() for name in names.split()}
 # The same for the letters of an option that take a value, where an empty role is none. In a program not listed here any letter may take one.
 LETTERS = {
@@ -43,7 +46,7 @@ LETTERS = {
 OTHERS = {'*': '', 'o': 'stays', 'H': 'signs'}
 SIGNS_IN = re.compile(r'(?i)\A(?:(?:proxy-)?authorization|[\w-]*-(?:key|token)):')
 # A credential belongs in a store of secrets.
-STORES = re.compile(r'\A(?:-\S+ (?:[^\s-]\S* )?){0,4}(?:[^\s-]\S* )?(?:[\w:-]*secrets?(?::\w+)*|secretsmanager|ssm|keyvault|env(?::\w+)?|config:set|auth|login|configure)(?: |$)')
+STORES = re.compile(r'\A(?:-\S+ (?:[^\s-]\S* )?){0,4}(?:[^\s-]\S* )?(?:[\w:-]*secrets?(?::\w+)*|secretsmanager|ssm|keyvault|env(?::\w+)?|variables|config:set|config appsettings|auth|login|configure)(?: |$)')
 # Programs that copy files, each with how many words stand before the names.
 COPIERS = {'scp': 0, 'rsync': 0, 'sftp': 0, 'aws s3': 2, 'gcloud storage': 2, **dict.fromkeys(('azcopy', 'b2', 'croc', 'gsutil', 'rclone', 's3cmd', 'wormhole'), 1)}
 ELSEWHERE = re.compile(r'\A[^/\s]*:')
@@ -51,9 +54,17 @@ ELSEWHERE = re.compile(r'\A[^/\s]*:')
 HERE = r'(?:localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0|host\.docker\.internal)(?=[:/?#]|$)(?![^/?#]*@)'
 ADDRESSED = {'curl', 'wget', 'http', 'https', 'xh', 'nc', 'ncat', 'netcat', 'telnet', 'socat'}
 SECRET_NAME = re.compile(r'(?i)key|token|secret|passw|credential')
-# What a call loads its variables from in code, and the texts in quotes that may name a file there.
-LOADS = re.compile(r'dotenv\w{0,20}+(?:["\']\)\.config)?\((?:[^()\n]|\([^()\n]*\))*\)')
+# A variable or an output in the place of a key, as in `?key=$KEY`.
+KEYED = re.compile(rf'(?:{SECRET_NAME.pattern})[\w-]{{0,40}}["\']?\s*[=:]\s*["\']?\ue000'.replace('(?i)', ''), re.IGNORECASE)
+# What a call loads its variables from in code, how code takes such a file apart, and how it reads a variable.
+LOADS = re.compile(r'(?:dotenv\w{0,20}+(?:(?:["\']\))?\.config)?|loadEnvFile|\.config(?=\(\s*\{\s*path\b))\((?:[^()\n]|\([^()\n]*\))*\)')
+PARSES, READS_ENV = re.compile(r'(?:partition|split)\(\s*["\'/]=|=["\']?\((?:\.|\[|\\[Sw])'), re.compile(r'environ|getenv|process\.env|\bENV\b')
+# The texts in quotes that may name a file there.
 LITERAL = re.compile(r'"((?:[^"\\\n]|\\.){0,500}+)"|\'((?:[^\'\\\n]|\\.){0,500}+)\'|`([^`\n]{0,500}+)`')
+# Commands that print lines of a file as they are.
+KEEPS = {'cat', 'head', 'sort', 'tail', 'tee', 'uniq'}
+# The options of `grep` that change nothing in which lines it prints.
+GREP, FLAGS = {'egrep', 'fgrep', 'grep', 'rg'}, re.compile(r'-(?:[EFGHINPachilnoqswxy]*e?|m\d+)|--(?:colou?r|only|ignore|no-|extended|fixed|perl|word|line|max)[\w=-]*')
 JSON_ESCAPE = re.compile(r'\\(?:u([0-9a-fA-F]{4})|[nrt])')
 MAX_DIFF = 12 * 1024 * 1024
 # How long the notes may take to read, and Git to answer. The client lets a call through after ten seconds.
@@ -102,6 +113,24 @@ def names_in(value: str) -> list[str]:
     return [value, *parts, *([value[at:] for at in range(2, 6)] if re.match(r'-\w.', value) else [])]
 
 
+# Many commands may run the same code.
+@cache
+def connects(code: str) -> bool:
+    """Whether code opens a connection to another computer."""
+    hosts = re.findall(r'https?://([^\s"\'`]*)', code)
+    return bool(CODE.search(code)) and not (hosts and all(re.match(HERE, host) for host in hosts))
+
+
+@cache
+def names_in_code(code: str) -> list[tuple[str, str]]:
+    """All that code may name, each with its role."""
+    texts = [''.join(literal) for literal in LITERAL.findall(LOADS.sub(' ', code))]
+    names = [name for text in texts for part in (text, *(text.split() if KNOWN.fullmatch(text.split(' ')[0]) else ())) for name in names_in(part)]
+    # Code that takes a file of variables apart looks for a key.
+    keys = PARSES.search(code)
+    return [('signs' if keys and '.env' in name else 'goes', name) for name in dict.fromkeys(names)]
+
+
 def roles(words: Iterable[Word], letters: dict[str, str], options: dict[str, str] = OPTIONS, rest: str = 'goes') -> Iterator[tuple[Word, str, str]]:
     """Each word of a command with what becomes of it, and the options it sets."""
     following = ''
@@ -121,6 +150,10 @@ def roles(words: Iterable[Word], letters: dict[str, str], options: dict[str, str
                 flags += letter
         elif SIGNS_IN.match(value):
             role = 'signs'
+        if role == 'goes' and KEYED.search(value):
+            role = 'signs'
+        elif role == 'says' and re.search('(?:^|=)fileb?://', value):
+            role = 'goes'
         yield word, role, flags
 
 
@@ -132,14 +165,9 @@ def roles_of(command: Command) -> list[tuple[Word, str]]:
 
 def names_copied(command: Command) -> list[Word] | None:
     """What a program that copies files is told to copy, and as the last one where to. None for any other program."""
-    words = [word for word, role in roles_of(command) if role == 'goes' and word.value[:1] != '-']
+    words = [word for word, role in roles_of(command) if role == 'goes' and (word.value[:1] != '-' or word.value == '-')]
     skip = COPIERS.get(command.program, COPIERS.get(f'{command.program} {words[0].value}') if words else None)
     return None if skip is None else words[skip:]
-
-
-def copies(command: Command) -> bool:
-    """Whether the file that a command writes holds all that is in the files it names."""
-    return command.program in ('cp', 'mv') or command.program == 'cat' and not command.source
 
 
 class Flow:
@@ -162,14 +190,13 @@ class Flow:
         """Take in what a command reads: its own input, or else all that the commands before it in a pipe print."""
         while command:
             self.follow([(word, role, command) for word in (*command.reads, *command.given)])
-            # A command in a group reads what the group reads.
-            while command and not command.source:
+            if not command.source:
+                # A command in a group reads what the group reads.
                 command = command.parent
-                self.follow([(word, role, command) for word in (*command.reads, *command.given)] if command else [])
-            command = command.source if command else None
-            if command:
-                if (id(command), role) in self.seen:
-                    break
+            elif (id(command.source), role) in self.seen:
+                break
+            else:
+                command = command.source
                 self.follow([(command, role, command)])
 
     def follow(self, found: list[tuple[Command | Word, str, Command]]) -> None:
@@ -193,8 +220,9 @@ class Flow:
                 if role != 'says':
                     self.names.append((thing, role, command))
                 more = [(one, 'signs' if role == 'signs' else 'goes', one) for one in thing.inner]
-                # A key that the call reads from a file is on its way to its own service.
-                more += [(word, 'signs' if word.inner and SECRET_NAME.search(name) else role, command)
+                # What a variable names is looked up where it stands, unless it is a pattern. A key that the call reads from a file is on
+                # its way to its own service.
+                more += [(word, 'signs' if role == 'signs' or word.inner and SECRET_NAME.search(name) else role if re.search(r'[*?\[]', word.value) else 'says', command)
                          for name in dict.fromkeys(MARK.findall(thing.value)) for word in self.shell.values.get(name, ())]
             todo += more[::-1]
 
@@ -207,6 +235,7 @@ class Guard:
         self.files = {os.path.realpath(file) for file in settings.private_files()}
         self.tops: dict[tuple, tuple[str, bool]] = {}  # The repositories that Git was asked about,
         self.matches: dict[str, list[str]] = {}  # and the files that each pattern stands for.
+        self.lines: dict[Command | None, str] = {}  # A pattern for the lines that are taken from what each command prints, empty for any.
         self.passages = None
 
     def private(self, real: str) -> bool:
@@ -260,7 +289,7 @@ class Guard:
         """Each file or private path that a word names in a folder, with whether it is private."""
         seen: set[str] = set()
         for word, folder in names:
-            word = word.removeprefix('file://')
+            word = re.sub(r'\Afileb?://', '', word)
             if not word or len(word) > 1024 or '\0' in word or '\n' in word:
                 continue
             full = word[0] in '/~'
@@ -278,13 +307,13 @@ class Guard:
                 elif os.path.isfile(real):
                     yield real, False
 
-    def values(self, word: Word, command: Command) -> Iterator[tuple[str, str]]:
-        """All that a word may name, each with the folder it is named from."""
-        for folder in command.folders:
-            for value in self.shell.expand(word, folder):
+    def values(self, words: Iterable[tuple[Word, Command]]) -> Iterator[tuple[str, str]]:
+        """All that some words may name, each with the folder it is named from. A script may hold the same word a thousand times."""
+        for written, pattern, folder in dict.fromkeys((word.value, word.pattern, folder) for word, command in words for folder in command.folders):
+            for value in self.shell.expand(Word(written, pattern), folder):
                 yield from ((name, folder) for name in names_in(value))
                 # To follow a pattern through many folders takes too long.
-                if word.pattern and 0 < len(re.findall(r'[*?\[][^/]*', value)) < 3:
+                if pattern and 0 < len(re.findall(r'[*?\[][^/]*', value)) < 3:
                     if (path := located(value, folder)) not in self.matches:
                         from glob import iglob
                         self.matches[path] = list(islice(iglob(path), 200))
@@ -297,28 +326,38 @@ class Guard:
             # As in `uv run - <<EOF`.
             return [*(self.shell.fed(command) if command.before and not command.program else ()), *self.shell.written(command, command.main)]
         code = [value for option, word in zip(words, words[1:]) if re.fullmatch(r'-\w*[ceprE]|--(?:eval|print)|eval', option.value) for value in self.shell.expand(word)]
-        return [*code, *self.shell.fed(command), *self.shell.written(command, next((word for word in words if word.value[:1] != '-'), None))]
+        # As in `bun run send.ts`.
+        return [*code, *self.shell.fed(command), *self.shell.written(command, next((word for word in words if word.value[:1] != '-' and word.value not in VERBS), None))]
 
-    def names_of(self, command: Command) -> Iterator[tuple[str, str]]:
-        """All that the words and the code of a command may name."""
-        for word in (*command.before, *(word for word, role in roles_of(command) if role in ('goes', 'signs')), *command.reads):
-            yield from self.values(word, command)
-        yield from self.names_in_code(command)
+    def picked(self, command: Command) -> str:
+        """A pattern for the lines that a `grep` lets through."""
+        words = [self.shell.expand(word) for word in command.words] if command.program in GREP else []
+        if any(value[:1] == '-' and not FLAGS.fullmatch(value) for values in words for value in values):
+            return ''
+        patterns = [after for flag, after in zip(words, words[1:]) if flag == ['-e']] or [values for values in words if values[0][:1] != '-'][:1]
+        # Each line that matches holds a word of the pattern, unless that word is optional.
+        found = [[] if MARK.search(part) else re.findall(r'\w{3,}', re.sub(r'\\.|\[[^\]]*\]|\w[?*{]', ' ', part))
+                 for values in patterns for value in values for part in re.split(r'\\?\|', value)]
+        return '|'.join(word for words in found for word in words) if all(found) else ''
 
-    def names_in_code(self, command: Command) -> Iterator[tuple[str, str]]:
-        for code in self.code_of(command):
-            for literal in LITERAL.findall(LOADS.sub(' ', code)):
-                yield from ((name, folder) for name in names_in(''.join(literal)) for folder in command.folders)
+    def copies(self, command: Command | None) -> bool:
+        """Whether the file that a command writes holds lines of the files which it names, or the ones before it in a pipe."""
+        while command and (command.program in {*KEEPS, 'cp', 'mv'} or self.lines.get(command)):
+            command = command.source
+        return command is None
+
+    def names_in_code(self, commands: Iterable[Command]) -> Iterator[tuple[str, tuple[str, str]]]:
+        """All that the code of some commands may name, each with its role."""
+        codes = dict.fromkeys((code, folder) for command in commands for code in self.code_of(command) for folder in command.folders)
+        return ((role, (name, folder)) for code, folder in codes for role, name in names_in_code(code))
 
     def sends(self, command: Command) -> bool:
         """Whether a command can send something off this computer."""
         program = command.program
         if any(word.value.startswith(('/dev/tcp/', '/dev/udp/')) for word in (*command.reads, *command.writes)):
             return True
-        for code in self.code_of(command):
-            hosts = re.findall(r'https?://([^\s"\'`]*)', code)
-            if CODE.search(code) and not (hosts and all(re.match(HERE, host) for host in hosts)):
-                return True
+        if any(map(connects, self.code_of(command))):
+            return True
         if program == 'open' or program in ADDRESSED:
             values = [self.shell.expand(word)[0] for word in command.words]
             if program == 'open':
@@ -328,56 +367,73 @@ class Guard:
         if (copied := names_copied(command)) is not None:
             # Files are fetched when the first name is the one that lies elsewhere.
             away = next((at for at, word in enumerate(copied) if ELSEWHERE.match(self.shell.expand(word)[0])), None)
-            return program != 'rsync' if away is None else away > 0
+            return program != 'rsync' if away is None else away > 0 or bool(command.source or command.reads or command.given)
         return program in SENDERS or program in AGENTS
 
-    def files_of(self, flow: Flow) -> dict[str, str]:
-        """The files that a flow names, each with the role of the word that does."""
-        found: dict[str, str] = {}
-        while flow.names:
-            names, flow.names = flow.names, []
-            for role in ('signs', 'goes'):
-                values = [value for word, own, command in names if own == role for value in self.values(word, command)]
-                values += [value for command in flow.code if role == 'goes' for value in self.names_in_code(command)]
-                for name, folder in dict.fromkeys(values):
+    def files_of(self, flow: Flow) -> dict[str, set[tuple[str, str]]]:
+        """The files that a flow names, each with the roles of the words that do, and the lines that are taken from it."""
+        found: dict[str, set[tuple[str, str]]] = {}
+        while flow.names or flow.code:
+            names, code, flow.names, flow.code = flow.names, flow.code, [], []
+            words: dict[tuple[str, str], list[tuple[Word, Command]]] = {}
+            for word, role, command in names:
+                words.setdefault((role, self.lines.get(command, '')), []).append((word, command))
+            values = {way: [*self.values(those)] for way, those in words.items()}
+            for role, value in self.names_in_code(code):
+                values.setdefault((role, ''), []).append(value)
+            # A script that runs by its own name.
+            flow.texts += [text for command in code for text in self.shell.written(command, command.main)]
+            for text, command in {text: command for command in code for text in self.code_of(command) if READS_ENV.search(text)}.items():
+                used = sorted(set(re.findall(r'\w+', text)) & self.shell.values.keys())
+                flow.follow([(word, 'signs' if SECRET_NAME.search(name) else 'says', command) for name in used for word in self.shell.values[name]])
+            for way, named in values.items():
+                for name, folder in dict.fromkeys(named):
                     for writer in self.shell.wrote.get(located(name, folder), ()) if self.shell.wrote and len(name) < 1024 else ():
                         # The call writes this file first.
-                        flow.take(writer, role if copies(writer) else 'stays')
-                found.update((path, role) for path, _ in self.named(values))
+                        flow.take(writer, way[0] if self.copies(writer) else 'stays')
+                for path, _ in self.named(named):
+                    found.setdefault(path, set()).add(way)
         return found
 
     def check_flow(self, flow: Flow, *, notes: bool = True) -> None:
         """Refuse a flow that holds a credential, or a passage of the notes where those may not go."""
         files = self.files_of(flow)
-        text = ' \0 '.join(flow.texts)
+        text = ' \0 '.join(dict.fromkeys(flow.texts))
         # The index of the notes takes the most time, so what needs none comes first.
         self.scan_credentials(text, 'The command')
         if notes:
             self.scan_passages(text, 'The command')
-        for path, role in files.items():
+        for path, ways in files.items():
             text, what = self.text_of(path), f'{path}, which the call names,'
-            if role == 'goes':
-                self.scan_credentials(text, what)
+            if lines := {lines for role, lines in ways if role == 'goes'}:
+                self.scan_credentials(text if '' in lines else '\n'.join(line for line in text.split('\n') if re.search('|'.join(lines), line, re.IGNORECASE)), what)
             if notes:
                 self.scan_passages(text, what)
 
-    def check_folders(self, command: Command) -> None:
+    def check_folders(self, sending: list[Command]) -> None:
         """A folder is copied with all that lies in it."""
-        copied = [(word, command) for word in (names_copied(command) or [])[:-1]]
-        while command := command.source:
-            copied += [(word, command) for word in command.words if command.program in ('tar', 'zip')]
-        for word, command in copied:
-            for name, folder in self.values(word, command):
-                real = os.path.realpath(located(name, folder)) if name and len(name) < 1024 and '\0' not in name else ''
-                if real and any(private.startswith(f'{real.rstrip("/")}/') for private in self.folders):
-                    raise Refusal(f'The command can send something and names {real}, which holds a private folder. Name each thing that should go.')
+        copied, seen = [(word, command) for command in sending for word in (names_copied(command) or [])[:-1]], set()
+        for command in sending:
+            while (command := command.source) and command not in seen:
+                seen.add(command)
+                copied += [(word, command) for word in command.words if command.program in ('tar', 'zip')]
+        for name, folder in self.values(copied):
+            real = os.path.realpath(located(name, folder)) if name and len(name) < 1024 and '\0' not in name else ''
+            if real and any(private.startswith(f'{real.rstrip("/")}/') for private in self.folders):
+                raise Refusal(f'The command can send something and names {real}, which holds a private folder. Name each thing that should go.')
 
     def check_shell(self, script: str) -> None:
         self.shell = shell = Shell(script, self.cwd, KNOWN)
         sending, flow = [command for command in shell.runs if self.sends(command)], Flow(shell)
+        for command in reversed(shell.runs):
+            passes_on = command.program in {*KEEPS, 'cut'} and not command.writes
+            self.lines[command] = self.lines.get(command.reader, '') if passes_on else self.picked(command)
         if sending:
             # A `cd` reads no file, and what `source` loads stays in the shell.
-            for path, private in self.named(name for command in shell.runs if command.program not in ('cd', 'pushd', 'source', '.') for name in self.names_of(command)):
+            readers = [command for command in shell.runs if command.program not in ('cd', 'pushd', 'source', '.')]
+            words = ((word, command) for command in readers
+                     for word in (*command.before, *(word for word, role in roles_of(command) if role in ('goes', 'signs')), *command.reads))
+            for path, private in self.named(chain(self.values(words), (name for _, name in self.names_in_code(readers)))):
                 if private:
                     raise Refusal(f'The command can send something and names {path}, which is private. '
                                   'Read a private file in a call of its own, and attach only files that lie outside the private folder.')
@@ -385,8 +441,7 @@ class Guard:
             stored = command.program not in LETTERS and STORES.match(' '.join(word.value for word in command.words[:12]))
             flow.take(command, 'stays' if command.program in AGENTS else 'signs' if stored else 'goes')
         self.check_flow(flow)
-        for command in sending:
-            self.check_folders(command)
+        self.check_folders(sending)
         if any(command.program in ('git', 'gh') for command in shell.runs):
             from commits import check_git
             check_git(self, shell)

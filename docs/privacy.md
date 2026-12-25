@@ -39,8 +39,8 @@ your computer. It does not see:
 - A shorter passage of a note, or a private image.
 - What is in a folder that a call sends whole. It does refuse one that holds your
   private folder.
-- What a program writes to a file in the same call, or a file whose name only the
-  shell works out.
+- What a program writes to a file in the same call, or a file whose name a program
+  prints.
 - The rest of a text file after 8 MB, or of a call it cannot check within seven
   seconds. It lets that call go and tells you so.
 

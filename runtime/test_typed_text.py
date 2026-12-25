@@ -41,7 +41,7 @@ class SavedFromAPromptTests(Sandbox):
                 typed(self.store, line)
 
     def test_a_tag_or_a_quoted_word_in_a_sentence_quotes_nothing(self) -> None:
-        for line in ("Always use <Spinner /> while data loads, never a text.", "Remove the extra </div> in every header.", '"pnpm test" is how we run the tests here.', "'main' is the branch that we release from."):
+        for line in ("Always use <Spinner /> while data loads, never a text.", "Remove the extra </div> in every header.", '"pnpm test" is how we run the tests here.', "Wrap every page in <main></main> please.", "```error: x``` came up in every run.", "'main' is the branch that we release from."):
             for prompt in (line, f"Fix the page.\n{line}\n{LINE}"):
                 with self.subTest(prompt=prompt):
                     self.store.record_prompt(prompt)

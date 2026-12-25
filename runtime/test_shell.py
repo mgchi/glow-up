@@ -13,7 +13,7 @@ SCRIPTS = (
     # The folder that each command runs in.
     'cd one && rec a; cd ..; rec b; cd - >/dev/null; rec c; cd; rec d',
     'cd missing || rec a; cd one/deep && cd ../../two && rec b || rec c; rec d',
-    '! cd one || rec a; ! cd missing && rec b',
+    '! cd one || rec a; ! cd missing && rec b; ! cd deep | cd .. || rec c',
     '(cd one; rec a); rec b; { cd two; }; rec c',
     'if cd missing; then rec a; else rec b; fi; if cd one && false; then rec c; elif rec d; then rec e; fi; rec f',
     'for name in one two; do (cd "$name" && rec a); done; for n in 1 2 3; do rec b; cd ..; done; rec c',
@@ -22,6 +22,8 @@ SCRIPTS = (
     'cd one | cd two; rec a; cd one | cat; rec b; cd two & wait; rec c',
     'pushd one >/dev/null; rec a; pushd ../two >/dev/null; rec b; popd >/dev/null; rec c',
     'case two in one) cd one;; two) cd two; rec a;; esac; rec b',
+    'say() { rec "$1" "$2"; }; say a "b c"; cd one; say d e; function tell { (cd ../two; rec "$*"); }; tell f; rec g',
+    'cd one; cd "$(pwd)/deep"; rec "$(pwd)"; cd "$(git rev-parse --show-toplevel)"; rec a',
     'cd "$PWD/one"; rec a; where=deep; cd "$where"; rec b "$PWD"; cd ~; rec c',
     'cat <(cd one; rec a); x=$(cd two && rec b; echo ../one); cd "two"; rec c; x="$(cd ..; rec d)"',
     # The commands that another one runs.
@@ -35,7 +37,10 @@ SCRIPTS = (
     "rec a # rec hidden; it's\nrec b '# c'; rec c;rec d&&rec e",
     "rec a <<EOF\nrec hidden; it's \"\nEOF\nrec b <<-'END' > /dev/null\n\trec hidden $(\n\tEND\nrec c <<< 'rec hidden'; rec d <<A; rec e <<B\nrec hidden\nA\nrec hidden\nB\nrec f",
     "echo 'rec hidden' > /dev/null; echo \"; rec hidden\" > /dev/null; [[ rec == hidden ]]; : 'rec hidden' \\; rec hidden; rec a",
-    'list=(a "b c" d); for item in "${list[@]}"; do rec "$item"; done; (( 1 < 2 )) && rec x; n=$((1+2)); rec y',
+    'for name in hidden; do : "$name"; done; for name in a b; do rec "$name"; done; two="c d"; rec $two; for name in $two; do rec "$name"; done',
+    'run() { "$@"; }; run rec a; read -r line <<< "b c"; rec "$line"; bash -c \'rec "$1"\' _ "d e"',
+    "cat > /dev/null <<'EOF'\nrec hidden\n  EOF\n\tEOF\nrec hidden\nEOF\nrec a; cat > /dev/null <<-EOF\n\trec hidden\n  EOF\n\tEOF\nrec b",
+    'list=(a "b c" d); for item in "${list[@]}"; do rec "$item"; done; (( 1 < 2 )) && rec x; n=$((1+2)); rec y; for last in 1 2; do last=z; done; rec "$last"',
 )
 
 

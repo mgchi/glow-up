@@ -69,6 +69,10 @@ class CredentialTests(unittest.TestCase):
         for name in ('DB_PASSWORD', 'SENDGRID_API_KEY', 'TWILIO_AUTH_TOKEN', 'GITHUB_CLIENT_SECRET', 'STRIPE_SECRET_KEY', 'JWT_SECRET', 'STRIPE_WEBHOOK_SECRET', 'GITHUB_TOKEN', 'TELEGRAM_BOT_TOKEN', 'CLOUDFLARE_API_TOKEN',
                      'SUPABASE_SERVICE_ROLE_KEY', 'ENCRYPTION_KEY', 'SECRET_KEY_BASE', 'secret_key_base', 'db_password', 'dbPassword', 'stripeApiKey', 'MY_NEXTAUTH_SECRET'):
             self.assert_kinds('a password or key', f'{name}={VALUE}', f'export {name}="{VALUE}"', f'"{name}": "{VALUE}"', f'{name}: {VALUE}')
+        # A value that is only words and short numbers, as in a test or a template.
+        words = ('test-secret-at-least-32-characters-long', 'super-secret-jwt-token-with-at-least-32-characters-long', 'test_secret_for_ci_only_1', 'x-csrf-token-header-v2-32', 'LOCAL-DEVELOPMENT-ONLY-2026')
+        self.assert_kinds('', *(f'{name}{sign}{word}"' for name in ('JWT_SECRET', 'NEXTAUTH_SECRET', NAME) for sign in ('=', ': "', " = '") for word in words))
+        self.assert_kinds('a password or key', *(f'JWT_SECRET={word}' for word in ('test-a1b2c3d4e5f6', 'horse-Battery7-staple', 'word-12345-word-1', 'aB3-dE5-gH7-jK9-mN1')))
         # What code and pages say of one, a key for every visitor of a page, and names of other things.
         self.assert_kinds('', f'NEXT_PUBLIC_SEARCH_API_KEY={VALUE}', f'VITE_API_KEY={VALUE}', f'csrf_token={VALUE}', f'page_token: {VALUE}', 'private_key: PKCS7PrivateKeyTypes', f'CACHE_KEY=node-modules-{VALUE}',
                           'DB_PASSWORD=$DB_PASSWORD_1', 'JWT_SECRET=${JWT_SECRET_1}', 'JWT_SECRET=process.env.JWT_SECRET_1', f'DB_PASSWORD={VALUE[:9]}', 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN_1 }}', f'TOKEN_{VALUE}')

@@ -5,9 +5,8 @@ import re
 _TAG_START = re.compile(r"<(\/?)([^\W\d][\w-]*)\b")
 _OPENING_TAG = re.compile(r"<[\s\\]*[^\W\d]")
 _CLOSING_TAG = re.compile(r"<[\s\\]*/\s*([^\W\d][\w-]*)\b")
-# What follows the name of a well-formed opening tag: the rest of a dotted name, attributes,
-# then `>` or `/>`, over one line or several. A slash that ends a bare value, as in
-# `<x path=/usr/>`, belongs to the value, so only a slash captured here makes the element empty.
+# What follows the name of a well-formed opening tag, over one line or several. Only a slash that is captured here makes the element
+# empty, as the one in `<x path=/usr/>` belongs to the value.
 _CLEAN_TAG = re.compile(r"""
     [^\s"'<>=/{}]*
     (?: \s+ (?: \{ [^{}<>]* \}
@@ -30,9 +29,8 @@ def _well_formed(prompt: str, raw: str, start: int, tag: re.Match[str]) -> re.Ma
     rest = (_CLEAN_END if closes else _CLEAN_TAG).match(prompt, start + tag.end())
     if not rest or rest.end() <= start + len(raw):
         return rest
-    # A tag that runs past its line is left as text where it is more likely prose, a quoted
-    # string or code: it follows an unclosed `<name` on its line, starts inside an open quote,
-    # crosses a code fence, or ends in a `>` that stands apart from a bare word.
+    # A tag that runs past its line is more likely prose or code when it follows an unclosed `<name`, starts inside a quote, crosses a
+    # fence, or ends in a `>` that stands apart from a bare word.
     before = raw[:tag.start()]
     if _TAG_START.search(before, before.rfind(">") + 1) or before.count('"') % 2 or _OPEN_QUOTE.search(before):
         return None
@@ -54,20 +52,12 @@ def _quotation(line: str) -> bool:
 
 
 def direct_user_text(prompt: str, *, complete: bool = False) -> str:
-    """Keep unquoted top-level prose for literal evidence checks.
+    """The lines of a prompt that stand in no quotation, no block of code and no tag.
 
-    Every opening tag quotes what follows. With `complete=True`, an opening tag that
-    no later closing tag names is ordinary text instead, so `Vec<String>`, a
-    placeholder, or a bare `<br>` quotes nothing. Neither does a closing tag without
-    any opening one before it, or `<Spinner />` in a sentence. Leave it off for text
-    that storage may have cut or redacted, because the other tag can be what was lost.
-
-    A tag normally has to fit on its line and start its name with an ASCII letter. A
-    well-formed tag may also run over several lines, or start its name with any letter
-    or an underscore.
+    An opening tag quotes what follows. In a `complete` prompt, one that was neither cut nor redacted, a tag that nothing closes later is
+    plain text, as in `Vec<String>` or `<br>`, and so are a closing one that nothing opens and `<Spinner />` or `<main></main>` in a sentence.
     """
-    # Closing tags are found in the raw text and in loose spellings, so a fence, an escaped
-    # slash, a case change, or broken markup cannot hide one. Each name keeps its last position.
+    # Closing tags are looked for in loose spellings too, so that no fence, backslash, capital letter or broken markup hides one.
     closing = {match.group(1).casefold(): match.start() for match in _CLOSING_TAG.finditer(prompt)}
     first = opening.start() if (opening := _OPENING_TAG.search(prompt)) else len(prompt)
     result: list[str] = []
@@ -84,9 +74,10 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
         item, indented = bool(_ITEM.match(line)), raw.startswith(("    ", "\t"))
         code = indented and not (listed and (item or follows))
         listed, follows = item and not code or listed and (indented or not line or raw[0] == " "), bool(line)
-        match = re.match(r"^(`{3,}|~{3,})", line)
+        # What stands between two ``` on one line is no block.
+        match = re.match(r"`{3,}(?!.*`)|~{3,}", line)
         if match:
-            marker = match.group(1)
+            marker = match.group()
             if not fence:
                 fence = marker
             elif marker[0] == fence[0] and len(marker) >= len(fence):
@@ -109,6 +100,9 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
                 finish = end + 1  # Loose markup runs to the first `>` on its line.
             else:
                 continue
+            empty = not closes and (clean[1] if clean else raw[end - 1] == "/")
+            if complete and clean and not closes and raw.startswith(f"</{name}>", finish):
+                finish, empty = finish + len(name) + 3, True
             if closes:
                 if tags and tags[-1] == name:
                     tags.pop()
@@ -116,7 +110,7 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
                     continue
                 else:
                     malformed = True
-            elif not (clean[1] if clean else raw[end - 1] == "/"):
+            elif not empty:
                 if complete and closing.get(name.casefold(), -1) < start + match.start():
                     continue
                 tags.append(name)

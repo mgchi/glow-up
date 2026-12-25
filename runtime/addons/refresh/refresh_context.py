@@ -406,14 +406,10 @@ def local_references(document: Document, context_root: Path | None = None) -> se
 
 
 def reference_closure(roots: set[str], references: dict[str, set[str]]) -> set[str]:
-    visited: set[str] = set()
-    pending = list(roots)
+    visited, pending = set(), set(roots)
     while pending:
-        name = pending.pop()
-        if name in visited:
-            continue
-        visited.add(name)
-        pending.extend(references.get(name, set()) - visited)
+        visited |= pending
+        pending = set().union(*(references.get(name, ()) for name in pending)) - visited
     return visited
 
 
@@ -612,10 +608,8 @@ def connections(tools_root: Path, config: RefreshSettings) -> Connections:
     wanted = config.servers()
     configured = MCPConfig()
     if wanted:
-        try:
+        with contextlib.suppress(OSError, ValueError):  # Each affected source will be marked unavailable.
             configured = MCPConfig.model_validate_json((Path.home() / ".claude.json").read_text())
-        except (OSError, ValueError):
-            pass  # Each affected source will be marked unavailable.
     available = {name: server for name, server in wanted.items() if server in configured.mcpServers
                  and any(tool.startswith(f"mcp__{server}__") for tool in permissions.permissions.allow)}
     prefixes = tuple(f"mcp__{server}__" for server in available.values())
@@ -631,14 +625,9 @@ def run_agent(stage: Path, tools_root: Path, prompt: str, budget: float, timeout
         config_root = Path(configuration)
         save_model(config_root / "settings.json", settings_for_stage(active.permissions, stage))
         save_model(config_root / "mcp.json", active.mcp)
-        env = dict(os.environ)
-        for key in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT"):
-            env.pop(key, None)
+        env = {key: value for key, value in os.environ.items() if key not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT")}
         env["AGENT_CONTEXT_WORKER"] = "1"
-        executable = shutil.which("claude")
-        if executable is None:
-            candidate = Path.home() / ".local/bin/claude"
-            executable = str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+        executable = shutil.which("claude") or shutil.which("claude", path=Path.home() / ".local/bin")
         if executable is None:
             raise ValueError("Install and sign in to Claude Code before enabling refresh.")
         args = [executable, "-p", prompt, "--no-session-persistence", "--restricted", "--strict-mcp-config", "--mcp-config", str(config_root / "mcp.json"),
@@ -671,11 +660,9 @@ def prune_logs(tools_root: Path) -> None:
     for path in (tools_root / "logs").glob("20*"):
         if path.is_file() and not linked_path(path) and path.stat().st_mtime < threshold:
             path.unlink()
-    for directory in (tools_root / "staging", tools_root):
-        pattern = "staging-*" if directory.name == "staging" else "config-*"
-        for path in directory.glob(pattern):
-            if path.is_dir() and not linked_path(path) and path.stat().st_mtime < time.time() - 86400:
-                shutil.rmtree(path)
+    for path in (*(tools_root / "staging").glob("staging-*"), *tools_root.glob("config-*")):
+        if path.is_dir() and not linked_path(path) and path.stat().st_mtime < time.time() - 86400:
+            shutil.rmtree(path)
 
 
 def prior_receipt(root: Path, name: str) -> RefreshState | None:
@@ -685,8 +672,7 @@ def prior_receipt(root: Path, name: str) -> RefreshState | None:
 
 def source_windows(config: RefreshSettings, now: float, previous: RefreshState | None,
                    attempt: RefreshState | None, legacy: float, bootstrap: bool) -> tuple[dict, dict]:
-    sources = {}
-    windows = {}
+    sources, windows = {}, {}
     limit = config.max_window_days * 86400
     for name in sorted(SOURCES):
         old = previous.sources.get(name) if previous else None
@@ -981,15 +967,12 @@ def main() -> int:
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if root is not None and not args.validate_stage:
             # Setup can fail before a staging directory or provider exists.
-            try:
-                with lock(root / "local/refresh/job.lock", blocking=False):
-                    latest = prior_receipt(root, "latest.json")
-                    if latest is None or latest.started < started:
-                        save_model(root / "local/refresh/latest.json", RefreshState(run_id=uuid.uuid4().hex,
-                                   status="failed", started=started, completed=time.time(), since=0, mode="setup",
-                                   reason="setup", sources=latest.sources if latest else {}))
-            except (OSError, ValueError):
-                pass
+            with contextlib.suppress(OSError, ValueError), lock(root / "local/refresh/job.lock", blocking=False):
+                latest = prior_receipt(root, "latest.json")
+                if latest is None or latest.started < started:
+                    save_model(root / "local/refresh/latest.json", RefreshState(run_id=uuid.uuid4().hex,
+                               status="failed", started=started, completed=time.time(), since=0, mode="setup",
+                               reason="setup", sources=latest.sources if latest else {}))
         # Another error can quote what the run read.
         print("Refresh could not complete. " + (str(error) if isinstance(error, Problem) else "Check glow-up status for the refresh project."))
         return 1

@@ -1,7 +1,9 @@
 """What the guard finds in the files that a command stages before it commits."""
 
 import unittest
+from unittest.mock import patch
 
+import commits
 from test_commits import CREDENTIAL, WORDS, CommitTests
 from test_support import PASSAGE, TOKEN
 
@@ -126,6 +128,27 @@ class UnstagedTests(CommitTests):
         self.assertEqual(sorted(path.name for path in new.iterdir()), ['.gitignore', 'ignored.log', 'notes.md'])
         # Where there is no repository, Git makes no commit.
         self.assert_goes('git add . && git commit -m Public', cwd=new)
+
+    def test_a_repository_in_a_folder_that_the_call_makes(self) -> None:
+        copy = self.write(self.home / 'copy.md', PASSAGE)
+        for start in ('git clone -q ~/wiki.git ~/wiki && cd ~/wiki', 'git worktree add -q ../wiki -b wiki && cd ../wiki', 'mkdir ~/wiki && cd ~/wiki && git init -q', 'git clone -q ~/wiki.git; cd wiki'):
+            for ways in ("cat > Notes.md <<'EOF'\n{}\nEOF\ngit add -A && git commit -qm Public && git push -q", "mkdir docs; echo '{}' > docs/notes.md; git add docs; git commit -m Public"):
+                self.assert_stopped(WORDS, f'{start}; {ways.format(PASSAGE)}')
+                self.assert_stopped(CREDENTIAL, f'{start}; {ways.format(TOKEN)}')
+                self.assert_goes(f'{start}; {ways.format("My own notes.")}')
+            self.assert_stopped(WORDS, f'{start} && cp {copy} . && git add -A && git commit -m Public')
+
+    def test_a_file_is_checked_once_for_all_commits_of_a_call(self) -> None:
+        self.write(self.app / 'folder/new.md', 'My own new notes.\n')
+        with patch.object(commits, 'output', side_effect=commits.output) as asked:
+            self.assert_goes('git add folder && git commit -m Public')
+            once = asked.call_count
+            self.assert_goes('; '.join(['git add folder && git commit -m Public'] * 9))
+            self.assertLessEqual(asked.call_count, 2 * once)
+
+    def test_it_says_how_to_go_on(self) -> None:
+        self.write(self.app / 'folder/new.md', TOKEN)
+        self.assert_stopped('in a call of its own', 'git add -A && git commit -m Public')
 
 
 class EverydayTests(CommitTests):
