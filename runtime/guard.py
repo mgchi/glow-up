@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import time
+from bisect import bisect_left
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
@@ -21,26 +22,50 @@ PROGRAMS = (f'curl|wget|https?|xh|aria2c|nc|ncat|netcat|socat|telnet|ftp|lftp|sf
             f'|aws|gcloud|gsutil|bq|az|azcopy|s3cmd|b2|doctl|fly|flyctl|heroku|vercel|netlify|wrangler|supabase|firebase|railway'
             f'|mail|mailx|sendmail|msmtp|mutt|osascript|{AGENTS}')
 # Where a command's name can stand: first on a line, after a sign that ends another command, or in a script given to a shell. Words
-# such as `sudo` and `FOO=1` may come before it.
-RUNS = (r'(?:^|[\n;&|(`]|(?:\s-\w*c|\beval)\s+\$?["\'])\s*+'
+# such as `sudo` and `FOO=1` may come before it. No part of a pattern here reaches over the place where the next match may start, or the time
+# would grow with the square of a text's length.
+RUNS = (r'(?:^|[\n;&|(`]|(?:\s-\w*c|\beval)\s+\$?["\']|\s-exec(?:dir)?\s)[^\S\n]*+'
         r'(?:(?:sudo|doas|env|exec|command|time|g?timeout|nohup|nice|xargs|parallel|watch|caffeinate|then|do|else|if|while|until|!|\{'
-        r'|-\S+|\w+=(?:"[^"]*"|\'[^\']*\'|\S*)|\d+[smh]?)\s++)*+(?:-exec\s+)?(?:[\w.~/-]*/)?')
-SENDS = re.compile(rf'{RUNS}(?P<program>{PROGRAMS})(?=[\s;&|)"\'`]|$)|\s-exec(?:dir)?\s+(?:{PROGRAMS})\s|\bopen\s+["\']?https?://')
+        r'|-[^\s;&|(`]++|\w++=(?:"[^"]*"|\'[^\']*\'|[^\s;&|(`"\']*+)|\d++[smh]?)[^\S\n]++)*+(?:[\w.~/-]*/)?')
+SENDS = re.compile(rf'{RUNS}(?P<program>{PROGRAMS})(?=[\s;&|)"\'`]|$)(?!\s*=\s)|\bopen\s+["\']?https?://')
 # Code that a call runs or writes can send too.
-CODE = re.compile(r'urlopen|urllib\.request|\brequests\.(?:get|post|put|patch|delete|request|Session)\b|\bhttpx\.|\baiohttp\.|http\.client'
-                  r'|smtplib|ftplib|paramiko|\bfetch\(|\baxios[.(]|XMLHttpRequest|Net::HTTP|/dev/tcp/|socket\.create_connection')
-GIT = re.compile(rf'{RUNS}(?:git\b[^\n;|&]*?\s(?P<verb>commit|push|--continue)\b|gh\s+repo\s+create\b[^\n;|&]*?\s--push\b)')
-# A file that a command writes, or reads a key or its own settings from, goes nowhere.
-STAYS = re.compile(r'(?:\d?>>?|(?<=\s)(?:-[ioO]|--(?:output|output-document|output-dir|key|cert|cacert|config|env-file|netrc-file|kubeconfig))(?=[\s=]))'
-                   r'[\s=]*(?:"[^"]*"|\'[^\']*\'|[^\s;&|"\']+)')
+CODE = re.compile(r'urlopen|urllib3?\.(?:request|PoolManager)|\brequests\.(?:get|post|put|patch|delete|request|Session)\b|\bhttpx\.|\baiohttp\.|http\.client'
+                  r'|smtplib|ftplib|paramiko|\bfetch\(|\baxios[.(]|XMLHttpRequest|Net::HTTP|/dev/(?:tcp|udp)/|socket\.create_connection')
+QUOTE = r'"(?:[^"\\]|\\.)*+"|\'[^\']*+\''
+VALUE = rf'(?:{QUOTE}|\\.|[$<]\((?:[^()]|\([^()]*+\))*+\)|`[^`]*+`|[^\s;&|(`"\'\\])++'
+# Git with the options that come before the name of its command.
+GIT_START = rf'git(?:\s+(?:(?:-[cC]|--(?:git-dir|work-tree|namespace))[\s=]*{VALUE}|-[^\s;&|]+)){{0,8}}+\s+'
+GIT = re.compile(rf'{RUNS}(?:{GIT_START}(?:(?P<verb>commit|push)|(?:lfs|subtree)\s+push|(?P<goes_on>am|cherry-pick|merge|rebase|revert)\s[^\n;|&(`]{{0,400}}?--continue)'
+                 r'(?![\w.-])|gh\s+repo\s+create\b[^\n;|&(`]{0,1000}?\s--push\b)')
+# A file goes nowhere when a command writes it, leaves it out, or reads a key or its own settings from it. A sign inside a quoted text writes
+# nothing, unless that text is a script.
+STAYS = re.compile(rf'(?P<shell>(?:\b(?:ba|da|k|z)?sh(?:\s+-\w+){{0,4}}?\s+-\w*c|\beval)\s+\$?)(?P<script>{QUOTE})|{QUOTE}|\\.'
+                   r'|(?P<stays>(?:\d?>>?|(?<=\s)(?:-[ioO]|--(?:output|output-document|output-dir|key|cert|cacert|config|env-file|netrc-file|kubeconfig'
+                   rf'|exclude|exclude-from|ignore|ignore-file))(?=[\s=]))[\s=]*(?!["\']?/dev/(?:tcp|udp)/){VALUE})')
+# Nor does one that a call loads its variables from, or fetches them into.
+LOADS = re.compile(rf'(?:^|(?<=[\n;&|(`"\']))[ \t]*+(?:source|\.)\s+{VALUE}|\b(?:env|export)\s+\$\([^()]*\)|\benv\s+pull\s+\S+'
+                   r'|dotenv\w{0,20}+(?:["\']\)\.config)?\((?:[^()\n]|\([^()\n]*\))*\)')
+# What takes a whole folder along to another computer.
+COPIES = re.compile(rf'{RUNS}(?:scp|rsync(?=[^\n;&|]{{0,400}}:)|rclone|sftp|croc|wormhole|aws\s+s3|gsutil|azcopy|s3cmd|b2|tar|zip)\s(?!=\s)')
+# A credential belongs in a store of secrets, in the variables that a command starts with, and in what it signs in with.
+STORES = re.compile(rf'{RUNS}(?:{PROGRAMS})\s+(?:-\S+\s+(?:[^\s-]\S*\s+)?){{0,4}}'
+                    r'(?:secrets?|secretsmanager|ssm|keyvault|env(?::\w+)?|config:set|auth|login|configure)\s')
+SIGNS_IN = re.compile(rf'^[\s(]*(?:(?:export|env|sudo|command|time)\s+)*(?:[A-Za-z_]\w*={VALUE}\s*)+'
+                      rf'|(?<=\s)(?:-H|-u(?=[\s=]*["\']?[^\s"\'$`]*[$`])|--(?:header|user|oauth2-bearer|cookie|password|token|api-key))[\s=]*{VALUE}'
+                      rf'|(?i:\bauthorization|(?<![\w-])[\w-]*-(?:key|token)):{VALUE}')
 MOVES = re.compile(r'(?:(?P<stays>\b(?:cd|pushd)\s+)|\s-C\s*|\s--work-tree[\s=])(?P<folder>"[^"]*"|\'[^\']*\'|[^\s;&|)]+)')
 MESSAGE = re.compile(r'\s(?:-[a-z]*F|--file)[\s=]*("[^"]*"|\'[^\']*\'|[^\s;&|)]+)')
-ASSIGNED = re.compile(r'(?:^|[\s;&])(\w+)=("[^"$`]*"|\'[^\']*\'|[^\s;&|"\'$`]+)')
-# The commands of a script. A sign inside quotes parts none.
-PARTS = re.compile(r'(?:"(?:[^"\\]|\\.)*+"|\'[^\']*+\'|[^\n;&|]|&(?!&)|\|(?!\|))++')
+ASSIGNED = re.compile(r'(?:^|[\s;&])(\w+)=("[^"$`]*"|\'[^\']*\'|"?\$\((?:[^()<]|<(?!<))*+\)"?|[^\s;&|"\'$`]+)')
+# The commands of a script, with each pipe as one of them, and the steps of a pipe. A sign inside quotes parts none.
+STEP = rf'{QUOTE}|\\.|[^\n;&|\\]|&(?!&)'
+PARTS, STEPS = re.compile(rf'(?:{STEP}|\|(?!\|))++'), re.compile(rf'(?:{STEP})++')
 # A command inside another one, unless a text of several lines is written there.
-INNER = re.compile(r'\$\(((?:[^()<]|<(?!<))*+)\)|`([^`<]*+)`')
-QUOTED = re.compile(r'"([^"]*)"|\'([^\']*)\'')
+INNER = re.compile(r'\$\(((?:[^()<]|<(?!<))*+)\)|(?<!\\)`([^`<]*+)`')
+# A text of several lines, what runs one as commands, and what runs one as code of its own.
+HEREDOC = re.compile(r'(?<!<)<<(?!<)-?\s*(["\'\\]?)([A-Za-z_]\w*)')
+SHELL = re.compile(rf'{RUNS}(?:(?:ba|da|k|z)?sh|ssh)\b(?!\.)')
+INTERPRETER = re.compile(rf'{RUNS}(?:python[\d.]*|node|deno|bun|ruby|perl|php|osascript)\b')
+QUOTES, QUOTED = re.compile(rf'{QUOTE}|\\.'), re.compile(r'"([^"]*)"|\'([^\']*)\'')
 JSON_ESCAPE = re.compile(r'\\(?:u([0-9a-fA-F]{4})|[nrt])')
 MAX_DIFF = 12 * 1024 * 1024
 # How long the notes may take to read, and Git to answer. The client lets a call through after ten seconds.
@@ -98,6 +123,44 @@ def with_values(script: str) -> str:
     return re.sub(r'\$(?:(\w+)|\{(\w+)\})', lambda match: values.get(match[1] or match[2], match[0]), script)
 
 
+def read(script: str) -> tuple[str, list[str]]:
+    """The commands of a script, and the code in it that another program runs. Any other text after `<<EOF` says something and names no file."""
+    if '<<' not in script:
+        return script, []
+    lines, ends = script.split('\n'), {}
+    for number, line in enumerate(lines):
+        ends.setdefault(line.strip(), []).append(number)
+    commands, code, number = [], [], 0
+    while number < len(lines):
+        line, number = lines[number], number + 1
+        for quote, word in HEREDOC.findall(line):
+            places = ends.get(word, [])
+            place = bisect_left(places, number)
+            if place == len(places) or SHELL.search(line):
+                continue
+            text, number = '\n'.join(lines[number:places[place]]), places[place] + 1
+            if CODE.search(text) or INTERPRETER.search(line):
+                code.append(text)
+            elif not quote:
+                line += ''.join(f' $({"".join(inner)})' for inner in INNER.findall(text))
+        commands.append(line)
+    return '\n'.join(commands), code
+
+
+def outgoing(script: str) -> str:
+    """A script without the names of the files that stay on this computer."""
+    def kept(match: re.Match[str]) -> str:
+        if match['stays']:
+            return ' '
+        if not match['shell']:
+            return match[0]
+        quote, inner = match['script'][0], match['script'][1:-1]
+        inner = outgoing(inner) if quote == "'" else outgoing(inner.replace('\\"', '"')).replace('"', '\\"')
+        return f'{match["shell"]}{quote}{inner}{quote}'
+
+    return STAYS.sub(kept, LOADS.sub(' ', MOVES.sub(' ', script)))
+
+
 def tokens(script: str) -> set[str]:
     """What the words of a command, and of a command inside it, may name. A path that stands in a longer text names nothing."""
     try:
@@ -110,6 +173,9 @@ def tokens(script: str) -> set[str]:
         words = re.split(r'[\s\'"]+', script)
     # A name in quotes can stand in code too, as in `open('my notes.md')`.
     found = {*words, *(''.join(quoted) for quoted in QUOTED.findall(script))}
+    # The shell runs nothing that stands in single quotes.
+    for inner in INNER.findall(QUOTES.sub(lambda quoted: ' ' if quoted[0][0] == "'" else quoted[0], script)):
+        found |= tokens(''.join(inner))
     for before, word in zip(['', *words], words):
         if re.fullmatch(r'-\w*c|eval', before):
             found |= tokens(word)
@@ -117,8 +183,6 @@ def tokens(script: str) -> set[str]:
         found.update(re.split('=[@<]|[=@;]', word)[1:] if re.search(r'\s', word) else re.split(r'[=@,;<>()\[\]{}\'"`|&]+', word))
         if re.match(r'-\w.', word):
             found.add(word[2:])
-        for inner in INNER.findall(word):
-            found |= tokens(''.join(inner))
     return found
 
 
@@ -169,9 +233,16 @@ class Guard:
         for note in self.passages_in(plain(text)).values():
             raise Refusal(f'{what} holds a passage from {note}, which is private. Say it without the private details, or leave it out.')
 
+    def text_of(self, path: str) -> str:
+        """What a file says, as far as there is time to read it."""
+        from passages import LARGEST, text_of
+        text = text_of(Path(path))
+        if text and os.path.getsize(path) > LARGEST:
+            self.unfinished = f'{path} is too large to read whole in time, so the guard of Glow Up read only its start.'
+        return text
+
     def scan_file(self, path: str) -> None:
-        from passages import text_of
-        self.scan(text_of(Path(path)), f'{path}, which the call names,')
+        self.scan(self.text_of(path), f'{path}, which the call names,')
 
     def named(self, words: Iterable[str], folders: list[Path]) -> Iterator[tuple[str, bool]]:
         """Each file or private path that words name, with whether it is private."""
@@ -202,36 +273,54 @@ class Guard:
             (found if match['stays'] else given).extend([Path(os.path.normpath(folder / word)) for folder in found[:8]])
         return list(dict.fromkeys([*found, *given]))[:8]
 
+    def check_copy(self, part: str, place: Path) -> None:
+        """A folder is copied with all that lies in it. The last word says where to."""
+        for word in [word.strip('"\'') for word in part.split() if word[0] != '-'][1:-1]:
+            real = os.path.realpath(place / os.path.expanduser(word))
+            if any(folder.startswith(f'{real.rstrip("/")}/') for folder in self.folders):
+                raise Refusal(f'The command can send something and names {real}, which holds a private folder. Name each thing that should go.')
+
+    def check_sent(self, part: str, places: list[Path]) -> None:
+        """The files that a command names, which it may send."""
+        def kept(match: re.Match[str]) -> str:
+            return match[0] if matters(match[0]) else ' '
+
+        sent = tokens(SIGNS_IN.sub(kept, part)) if not STORES.search(part) else set()
+        for words, scan in ((sent, self.scan), (tokens(part) - sent, self.scan_passages)):
+            for path, _ in self.named(words, places):
+                scan(self.text_of(path), f'{path}, which the call names,')
+
     def check_shell(self, script: str) -> None:
         script = with_values(script)
-        places = self.places(script)
-        git = {match['verb'] or 'push' for match in GIT.finditer(script)}
-        sends, code = [match['program'] for match in SENDS.finditer(script)], CODE.search(script)
-        going = STAYS.sub(' ', MOVES.sub(' ', script))
+        commands, code = read(script)
+        places, going = self.places(commands), outgoing(commands)
+        code = [LOADS.sub(' ', text) for text in code]
+        # A file that another command of the call names is not sent. A word in code is no command, such as the `b2` of `b2 = 1`.
+        parts = [part for part in PARTS.findall(going) if SENDS.search(part) or CODE.search(part)] + [text for text in code if CODE.search(text)]
         # The index of the notes takes the most time, so what needs none comes first.
         self.scan_credentials(script, 'The command')
-        if sends or code:
-            for path, private in self.named(tokens(going), places):
+        if parts:
+            for path, private in self.named({word for text in (going, *code) for word in tokens(text)}, places):
                 if private:
                     raise Refusal(f'The command can send something and names {path}, which is private. '
                                   'Read a private file in a call of its own, and attach only files that lie outside the private folder.')
         self.scan_passages(script, 'The command')
-        if sends or code:
-            # A file that another command of the call names is not sent.
-            parts = [going] if code else [part for part in PARTS.findall(going) if SENDS.search(part)]
-            if code or set(sends) - set(AGENTS.split('|')):
-                for path, _ in self.named({word for part in parts for word in tokens(part)}, places):
-                    self.scan_file(path)
+        for part in parts:
+            if part not in code and COPIES.search(part):
+                self.check_copy(part, places[-1])
+            if CODE.search(part) or {match['program'] for match in SENDS.finditer(part)} - set(AGENTS.split('|')):
+                self.check_sent(part, places)
+        git = {'commit' if match['goes_on'] or match['verb'] == 'commit' else 'push' for match in GIT.finditer(commands)}
         if git:
             from commits import check_commit, check_push
-            for name in MESSAGE.findall(script):
+            for name in MESSAGE.findall(commands):
                 for path, _ in self.named([unquoted(name)], places):
                     self.scan_file(path)
             for place in places:
-                if git - {'push'}:
-                    check_commit(self, place, script)
+                if 'commit' in git:
+                    check_commit(self, place, commands)
                 if 'push' in git:
-                    check_push(self, place, script)
+                    check_push(self, place, commands)
 
     def check_other(self, payload: object) -> None:
         texts = list(strings(payload))

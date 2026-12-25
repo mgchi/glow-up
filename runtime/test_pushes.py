@@ -33,6 +33,60 @@ class PushTests(CommitTests):
         self.commit_all('Without them')
         self.assert_stopped('A commit that this push would send adds', *ways)
 
+    def test_what_else_the_call_says_hides_no_commit(self) -> None:
+        self.write(self.app / 'fresh.md', PASSAGE)
+        self.commit_all('Holds the words')
+        self.assert_stopped(WORDS, 'git log --oneline @{u}..HEAD && git push', 'git log origin/main..HEAD; git push', 'ls .. && git push', 'git diff --stat HEAD.. ; git push', 'git diff ^HEAD; git push', 'git show HEAD^! | cat; git push',
+                            'git rev-list --not HEAD; git push', 'git push origin HEAD:main', 'git push origin HEAD~0:main')
+        git(self.app, 'checkout', '-qb', 'new')
+        self.assert_stopped(WORDS, 'git rev-parse --abbrev-ref @{u} 2>/dev/null || git push -u origin HEAD', 'git fetch origin && git merge @{u}; git push -u origin new')
+
+    def test_a_commit_that_it_names_by_its_number(self) -> None:
+        git(self.app, 'checkout', '-qb', 'side')
+        self.write(self.app / 'fresh.md', PASSAGE)
+        self.commit_all('Holds the words')
+        number = git(self.app, 'rev-parse', 'HEAD')
+        git(self.app, 'checkout', '-q', 'main')
+        self.assert_stopped(WORDS, f'git push origin {number}:refs/heads/x', f'git push origin {number[:9]}:refs/heads/x', 'git checkout side && git push', 'git push origin side~0:x', 'git push origin refs/heads/side')
+        self.assert_goes('git push origin deadbeef99:refs/heads/x', 'git log --all && git push', 'git branch --all; git push', 'git fetch --tags && git push')
+
+    def test_a_command_that_only_holds_the_word_push(self) -> None:
+        self.write(self.app / 'fresh.md', PASSAGE)
+        self.commit_all('Holds the words')
+        self.assert_goes('git stash push -m mine', 'git config push.autoSetupRemote true', 'git config --global push.default current', 'git log --grep push', 'git stash push -- tracked.md && git status', 'git help push', 'git commit-graph write')
+        self.assert_stopped(WORDS, 'git subtree push --prefix folder origin pages', 'git lfs push origin main', "git -c core.sshCommand='ssh -i key; x' push", 'git -c a.b="c d" --no-pager push', 'git -C . push')
+
+    def test_commits_that_git_cannot_read_are_told(self) -> None:
+        self.write(self.app / 'fresh.md', 'My own notes, and more of them.\n')
+        self.commit_all('My own')
+        number = git(self.app, 'rev-parse', 'HEAD:fresh.md')
+        (self.app / '.git/objects' / number[:2] / number[2:]).unlink()
+        verdict, said = self.answer('git push')
+        self.assertEqual(verdict, '')
+        self.assertIn('Git could not show every commit that this push would send', said)
+
+    def test_a_repository_without_a_commit(self) -> None:
+        new = self.repository('new')
+        self.assert_goes('git push', 'git push -u origin main', cwd=new)
+
+    def test_a_merge_that_keeps_the_lines_of_both_sides(self) -> None:
+        git(self.app, 'checkout', '-qb', 'side')
+        self.write(self.app / 'tracked.md', 'My own notes.\nSide.\n')
+        self.commit_all('Side')
+        git(self.app, 'checkout', '-q', 'main')
+        self.write(self.app / 'tracked.md', f'My own notes.\nUse {TOKEN} here.\n{PASSAGE}\n')
+        self.commit_all('Main')
+        git(self.app, 'push', '-q')
+        git(self.app, 'checkout', '-q', 'side')
+        with self.assertRaisesRegex(AssertionError, 'git'):
+            git(self.app, 'merge', '-q', 'main')
+        self.write(self.app / 'tracked.md', f'My own notes.\nSide.\nUse {TOKEN} here.\n{PASSAGE}\n')
+        self.commit_all('Merge')
+        self.assert_goes('git push -u origin side')
+        self.write(self.app / 'fresh.md', TOKEN.replace('a1', 'z9'))
+        self.commit_all('Another')
+        self.assert_stopped(CREDENTIAL, 'git push -u origin side')
+
     def test_what_a_remote_holds_already_is_not_checked_again(self) -> None:
         self.write(self.app / 'fresh.md', PASSAGE)
         self.commit_all('Holds the words')

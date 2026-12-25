@@ -4,27 +4,35 @@ import json
 import os
 import re
 
-# Each run of blanks and each value is taken whole and never given back, so a long run is read once.
+# Each run of blanks and each value is taken whole and never given back, and ends where the next one may start or after a set length. So the
+# time grows only with the length of a text.
 PATTERNS = {
     'an access token': re.compile(
-        r'\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|glpat-[A-Za-z0-9_-]{20,}'
-        r'|xox[abeprs]-[A-Za-z0-9-]{10,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{36}|AIza[A-Za-z0-9_-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16})\b'),
+        r'\b(?:sk-(?=[A-Za-z_-]{0,60}+[0-9])[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{25,}|github_pat_[A-Za-z0-9_]{25,}|glpat-[A-Za-z0-9_-]{20,}'
+        r'|xox[abeprs]-(?=[A-Za-z-]{0,60}+[0-9])[A-Za-z0-9-]{10,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{36}|AIza[A-Za-z0-9_-]{35}|(?:AKIA|ASIA)[A-Z0-9]{16})\b'),
     'a bearer token': re.compile(r'(?i)\bBearer\s+(?=[A-Za-z_.~+/=-]*+[0-9])[A-Za-z0-9_.~+/=-]{24,}+'),
     'a URL with a password': re.compile(
         r'(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s/:@]*+:[^\s/@${}<>]{6,}@[^\s\'"]++'),
-    'a private key': re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?'),
+    'a private key': re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:[^-]|-(?!----(?:BEGIN|END) ))*+-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?'),
     # A value with a letter and a digit in it. One with a dot in it is code that reads the value from somewhere else.
     'a password or key': re.compile(
         r'(?i)\b(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|client[_-]?secret|(?:aws[_-]?)?secret[_-]?(?:access[_-]?)?key|password|passwd)'
-        r'\s*+(?:["\']\s*+)?[:=]\s*+["\']?(?=[A-Za-z+/_=-]*+[0-9])(?=[0-9+/_=-]*+[A-Za-z])[A-Za-z0-9+/_=-]{16,}+(?=["\'\s,;)}]|$)'),
+        r'\s*+(?:["\']\s*+)?[:=]\s*+["\']?(?=[A-Za-z+/_=-]{0,500}+[0-9])(?=[0-9+/_=-]{0,500}+[A-Za-z])[A-Za-z0-9+/_=-]{16,500}+(?=["\'\s,;)}]|$)'),
 }
+# What stands for a secret in an example, the words that a sample database is opened with, and the places where one runs on this computer.
+EXAMPLE = re.compile(r'(?i)x{5}|\*{3}|\.{3}|12345678|abcdefgh|example|placeholder|change[_-]?me|insecure|dummy|your[_-]')
+SAMPLE = re.compile(r'(?i)\A[^:]*://[^\s/:@]*:(?:(?:my|your)?[_-]?(?:pass(?:word|wd)?|pwd|secret|postgres(?:ql)?|mysql|admin|user(?:name)?)[_-]?\d{0,4}@'
+                    r'|[^@]*@(?:localhost|127\.[\d.]+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|db|database|postgres(?:ql)?|mysql|mariadb|mongo(?:db)?|redis'
+                    r'|rabbitmq)(?![\w.-]))')
 SECRET_NAME = re.compile(r'(?i)(?:key|token|password|secret|credential)(?:$|_)')
 REMOVED = '[REDACTED]'
 
 
 def found(text: str) -> dict[str, str]:
     """Each credential in a text, with what kind it is."""
-    return {match.group(): kind for kind, pattern in PATTERNS.items() for match in pattern.finditer(text)}
+    # Of a URL, only what comes before the host can be an example.
+    return {value: kind for kind, pattern in PATTERNS.items() for value in {match.group() for match in pattern.finditer(text)}
+            if not EXAMPLE.search(value.split('@')[0]) and not SAMPLE.match(value)}
 
 
 def redact(text: str) -> str:

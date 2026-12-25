@@ -94,6 +94,20 @@ class StagedTests(CommitTests):
         self.stage('fresh.md', TOKEN)
         self.assert_stopped(CREDENTIAL, 'git commit -m Merge', 'git merge --continue')
 
+    def test_a_conflict_that_keeps_the_lines_of_both_sides(self) -> None:
+        for branch, line in (('side', 'Side.'), ('main', f'Use {TOKEN} here.\n{PASSAGE}')):
+            git(self.app, 'checkout', '-q', *(['-b'] if branch == 'side' else []), branch)
+            self.write(self.app / 'tracked.md', f'My own notes.\n{line}\n')
+            self.commit_all(branch)
+        git(self.app, 'checkout', '-q', 'side')
+        with self.assertRaisesRegex(AssertionError, 'git'):
+            git(self.app, 'merge', '-q', 'main')
+        both = f'My own notes.\nSide.\nUse {TOKEN} here.\n{PASSAGE}\n'
+        self.write(self.app / 'tracked.md', both)
+        self.assert_goes('git add tracked.md && git commit --no-edit', 'git add -A && git merge --continue', 'git commit -am Merge')
+        self.write(self.app / 'tracked.md', both + TOKEN.replace('a1', 'z9'))
+        self.assert_stopped(CREDENTIAL, 'git add tracked.md && git commit --no-edit', 'git commit -am Merge')
+
     def test_going_on_with_a_merge_rebase_or_pick_checks_what_is_staged(self) -> None:
         ways = ('git merge --continue', 'git rebase --continue', 'git cherry-pick --continue', 'git revert --continue', 'git am --continue', 'git rebase --continue 2>&1', 'GIT_EDITOR=true git rebase --continue',
                 'git -c core.editor=true rebase --continue', f'git -C {self.app} rebase --continue', 'cd folder && git rebase --continue')

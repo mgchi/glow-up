@@ -63,6 +63,12 @@ class SessionTests(Sandbox):
         [(_, prompt)] = self.store.prompts()
         self.assertIn(SHIP, prompt)
 
+    def test_many_notices_before_a_typed_text_take_no_time(self) -> None:
+        started = time.monotonic()
+        self.types(f'{NOTICE}\n' * 200 + SHIP)
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual([prompt for _, prompt in self.store.prompts()], [SHIP])
+
     def test_an_excluded_repository_gets_the_lines_and_records_nothing(self) -> None:
         self.store.save('personal', 'style', 'Keep answers brief.', 'x', 'prompt-1')
         self.configure(orchestration_exclusions=[str(self.app)])
@@ -147,6 +153,8 @@ class ToolCallTests(Sandbox):
             with self.subTest(other=other):
                 self.assertEqual(self.call('Bash', command=other), {})
         self.assertEqual(self.call('Bash', command=f'glow-up remember "Use {TOKEN}"')['hookSpecificOutput']['permissionDecision'], 'allow')
+        # Codex reports an answer that allows a call as a failure of the hook.
+        self.assertEqual(self.hook('PreToolUse', client='codex', tool_name='Bash', tool_input={'command': command}), {})
 
     def test_in_conductor_a_refusal_comes_before_a_hand_off(self) -> None:
         put_off = {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': 'Hand off now.'}}

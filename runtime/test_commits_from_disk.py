@@ -2,8 +2,8 @@
 
 import unittest
 
-from test_commits import WORDS, CommitTests
-from test_support import PASSAGE
+from test_commits import CREDENTIAL, WORDS, CommitTests
+from test_support import PASSAGE, TOKEN
 
 
 class UnstagedTests(CommitTests):
@@ -40,6 +40,33 @@ class UnstagedTests(CommitTests):
         self.assert_goes(*everything)
         self.write(self.app / 'tracked.md', PASSAGE)
         self.assert_stopped(WORDS, 'git add -u && git commit -m Public', *everything[:3])
+
+    def test_a_message_says_nothing_about_the_files_that_a_commit_takes(self) -> None:
+        self.write(self.app / '.env', TOKEN)
+        self.write(self.app / 'tracked.md', PASSAGE)
+        messages = (EverydayTests.MESSAGE, '":bug: Fix the login page"', '"Fix {a,b} and $HOME"', "'Run `make`, or $(make ship)'", '"$MESSAGE"', '"$(cat message.txt)"', '"Fix it" -m "Not {1..3}"')
+        for message in messages:
+            self.assert_goes(f'git commit -m {message}', f'git add folder/inner.md && git commit -m {message}', f'git add folder && git commit --message={message} && git push')
+            self.assert_stopped(WORDS, f'git commit -am {message}', f'git add -u && git commit -m {message}', f'git add folder tracked.md && git commit -m {message}')
+            self.assert_stopped(f'{CREDENTIAL} in .env. Leave that file out', f'git add .env && git commit -m {message}')
+        self.assert_goes("git commit -F - <<'EOF'\nRun git add -A, then `git commit`:\ngit add -A\nEOF", "cat > folder/inner.md <<'EOF'\nCosts $5.\nEOF\ngit add folder/inner.md && git commit -m Public",
+                         'python3 tracked.md && git add folder && git commit -m Public', 'cat .env | head -1; git commit -m Public', 'echo $HOME && git add folder/inner.md && git commit -m Public')
+
+    def test_a_folder_with_the_name_of_a_command_is_not_taken_by_it(self) -> None:
+        for name in ('git', 'add', 'commit'):
+            self.write(self.app / name / 'config', 'My own settings.\n')
+        self.commit_all('Settings of my programs')
+        for name in ('git', 'add', 'commit'):
+            self.write(self.app / name / 'config', PASSAGE)
+            self.write(self.app / name / 'new.env', TOKEN)
+        self.assert_goes('git commit -m Public', 'git add folder && git commit -m Public', '/usr/bin/git add folder && /usr/bin/git commit -m Public', 'git add; git commit -m Public')
+        self.assert_stopped(WORDS, 'git add folder git/config && git commit -m Public', 'git commit -m Public add commit/config', 'git add commit/config && git commit -m Public')
+
+    def test_every_way_to_name_the_files_of_an_add(self) -> None:
+        self.write(self.app / '.env', TOKEN)
+        self.assert_stopped(CREDENTIAL, *(f'{ways} && git commit -m Public' for ways in (
+            'git add ~/code/my-app/.env', 'git add $FILES', 'git add $(git ls-files -o)', 'git ls-files -o | xargs git add', 'git add {.env,folder}', 'for name in .env x; do git add "$name"; done',
+            'git add --pathspec-from-file=list.txt', 'find . -type f -exec git add {} +', "find . -name '.e*' -exec git add {} \\;", 'git add -u && git add .env')), "bash <<'EOF'\ngit add -A\nEOF\ngit commit -m Public")
 
     def test_text_that_the_last_commit_holds_is_not_new_on_disk(self) -> None:
         self.write(self.app / 'tracked.md', PASSAGE)

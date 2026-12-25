@@ -33,11 +33,10 @@ def hashes(text: str, step: int = 1) -> Iterator[int]:
 
 
 def text_of(path: Path) -> str:
-    """What a file says. Empty for one that is not text, or too large."""
+    """What the start of a file says, which is all of it for nearly every one. Empty for one that is not text."""
     try:
-        if path.stat().st_size > LARGEST:
-            return ''
-        data = path.read_bytes()
+        with path.open('rb') as file:
+            data = file.read(LARGEST)
     except OSError:
         return ''
     return '' if b'\0' in data[:8192] else data.decode('utf-8', errors='replace')
@@ -94,7 +93,8 @@ class Passages:
                 state = file.stat()
             except OSError:
                 continue
-            current[str(file)] = (state.st_size, state.st_mtime_ns)
+            if state.st_size <= LARGEST:
+                current[str(file)] = (state.st_size, state.st_mtime_ns)
         for path in known.keys() - current.keys():
             with self.connection:
                 self.drop(path)

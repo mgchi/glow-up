@@ -33,6 +33,19 @@ class CredentialTests(unittest.TestCase):
                           f'redis://:{VALUE[:9]}{HOST}')
         self.assert_kinds('', 'https://example.invalid:8080/a@b', f'https://sam{HOST}', f'https://sam:${{SECRET_WORD}}{HOST}', f'postgres://user:<your-word>{HOST}')
 
+    def test_an_example_is_no_credential(self) -> None:
+        def url(word: str, host: str, user: str = 'app') -> str:
+            return 'postgres://' + user + ':' + word + '@' + host + '/app'
+
+        # The first two are the names of styles in every notebook that shows a scikit-learn model.
+        self.assert_kinds('', 'sk-' + 'toggleable__label-arrow', 'sk-' + 'estimator-doc-link-hover', 'sk-' + 'x' * 32, 'sk-' + '1234567890abcdef' * 2, 'ghp' + '_' + 'X' * 36, 'github' + '_pat_your_token_goes_here_1',
+                          'xox' + 'b-your-bot-token', 'AKIA' + 'IOSFODNN7' + 'EXAMPLE', KEY + '=change-me-in-production-1', 'SECRET' + '_KEY = "django-insecure-' + VALUE + '"')
+        for word in (NAME, NAME.upper(), 'secret', 'postgres', f'your-{NAME}', f'my{NAME}1', 'changeme', 'example1', 'xxxxxxxx'):
+            self.assert_kinds('', url(word, 'host:5432'))
+        for host in ('localhost', 'localhost:5432', '127.0.0.1', 'db', 'postgres:5432', 'host.docker.internal'):
+            self.assert_kinds('', url(VALUE[:9], host))
+        self.assert_kinds('a URL with a password', url(VALUE[:9], HOST[1:], user=NAME), url(VALUE[:9], 'prod-db'), url(VALUE[:9], 'localhost.example.invalid'))
+
     def test_a_private_key(self) -> None:
         dashes = '-' * 5
         for kind in ('', 'RSA ', 'OPENSSH ', 'EC '):
@@ -60,7 +73,7 @@ class CredentialTests(unittest.TestCase):
 
     def test_a_long_run_is_read_once(self) -> None:
         for text in (NAME + ' ' * 200_000 + 'x', NAME + '=' + 'a' * 200_000 + '!', BEARER + ' ' + 'a' * 200_000, 'https://' + 'a' * 200_000, 'https://a:' + 'b' * 200_000,
-                     'sk-' * 60_000, 'BEGIN ' * 30_000, '-' * 5 + 'BEGIN PRIVATE KEY' + '-' * 5 + 'a' * 200_000, 'z' * 1_000_000, '0123456789abcdef' * 10_000):
+                     'sk-' * 60_000, 'xox' + 'b-' * 90_000, (NAME + '=') * 20_000, (NAME + '=1') * 20_000 + '!', f'{BEARER}=' * 30_000, 'BEGIN ' * 30_000, '-' * 5 + 'BEGIN PRIVATE KEY' + '-' * 5 + 'a' * 200_000, ('-' * 5 + 'BEGIN PRIVATE KEY' + '-' * 5) * 10_000, 'z' * 1_000_000, '0123456789abcdef' * 10_000):
             with self.subTest(text=text[:20]):
                 started = time.monotonic()
                 credentials.found(text)

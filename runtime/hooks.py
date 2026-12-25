@@ -17,7 +17,7 @@ LOCAL = {'Agent', 'AskUserQuestion', 'BashOutput', 'Edit', 'EnterPlanMode', 'Ent
 # The client lets a call through when a hook takes ten seconds.
 SECONDS = 7.0
 # A client reports a finished background task as a prompt that nobody typed.
-NOTICE = re.compile(r'\s*(?:<task-notification>.*?</task-notification>\s*)+', re.DOTALL)
+NOTICE = re.compile(r'\s*(?:<task-notification>.*?</task-notification>\s*)++', re.DOTALL)
 
 
 class OutOfTime(Exception):
@@ -33,7 +33,7 @@ def said(event: str, **fields: str) -> dict:
     return {'hookSpecificOutput': {'hookEventName': event, **fields}}
 
 
-def before_tool(settings_path: Path, event: dict, folder: Path, started: float) -> dict | None:
+def before_tool(settings_path: Path, event: dict, folder: Path, client: str, started: float) -> dict | None:
     tool = event.get('tool_name') or ''
     if tool in LOCAL:
         return None
@@ -51,6 +51,9 @@ def before_tool(settings_path: Path, event: dict, folder: Path, started: float) 
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
+    if verdict == 'allow' and client != 'claude':
+        # Codex takes this answer for a failure of the hook, and asks the user as its own settings say.
+        return None
     if verdict:
         return said('PreToolUse', permissionDecision=verdict, permissionDecisionReason=reason)
     return {'systemMessage': reason} if reason else None
@@ -96,7 +99,7 @@ def answer(settings_path: Path, client: str, event: dict, started: float) -> dic
         from addons.conductor import turn_handoff
         handoff = turn_handoff.answer(settings_path, event, bool(NOTICE.fullmatch(event.get('prompt') or '')))
     if name == 'PreToolUse':
-        guarded = before_tool(settings_path, event, folder, started)
+        guarded = before_tool(settings_path, event, folder, client, started)
         # What the guard found comes first: a call that is only put off may be made again.
         refused = (guarded or {}).get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'
         return guarded if refused else handoff or guarded
