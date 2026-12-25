@@ -39,7 +39,8 @@ started with.
 
 If Git cannot pull, the command shows what Git said. If the command itself does
 not start, such as after a Python upgrade, run `git pull` and `./install` in the
-clone. That also repairs a broken Python environment.
+clone. That also repairs a broken Python environment, and finishes an install that
+was stopped halfway.
 
 ## Check that it works
 

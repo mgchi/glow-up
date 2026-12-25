@@ -15,8 +15,9 @@ glow-up remember "Always run the tests with make check."
 
 - **Your words.** The command looks for the line in what you typed in the last
   seven days and refuses one that is not there. Pasted and quoted text does not
-  count. When your line needs the conversation to make sense, the agent adds
-  the rule in one sentence with `--as`, and a session gets both.
+  count. When the agent saves a part of a sentence, the whole one is kept beside
+  it. When your line needs the conversation to make sense, the agent adds the
+  rule in one sentence with `--as`, and a session gets both.
 - **Where it counts.** A line belongs to the project you said it in, with every
   worktree of its repository. Say "in every project" and the agent adds
   `--everywhere`.
@@ -24,7 +25,7 @@ glow-up remember "Always run the tests with make check."
   `glow-up forget <key>`. A line saved with the `--key` of another one takes its
   place.
 - **How many.** The lines of a project and the ones for every project may hold
-  16,000 characters together, and every session gets all of them. When they are
+  14,000 characters together, and every session gets all of them. When they are
   full, the next save asks you to drop or replace one. Nothing is pushed out.
 
 Your request and the repository's own instructions come before a saved line,

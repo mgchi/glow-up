@@ -10,15 +10,16 @@ Glow Up is less than half its size, answers a tool call about seven times as fas
 
 - When you state something that should last, your agent saves it in the same turn with one command, `glow-up remember "<your line>"`. It no longer writes files, keeps runs or gets a reminder as it stops.
 - Every session starts with every line you saved. Earlier releases gave it 12 and did not say so.
-- The guard lets each call pass that stays on your computer, and reads only what a call would send, commit or push. When it stops one, it says what it found and where.
+- The guard lets each call pass that stays on your computer, and reads only what a call would send, commit or push. It no longer takes an example key, or one that a call signs in with, for a leak. When it stops a call, it says what it found and where.
 - A repository becomes a project when its first line is saved. `glow-up project remove` takes one out.
-- `glow-up ask claude`, `codex` or `both` gets a second opinion. The line `team: both` in a prompt still does.
+- `glow-up ask claude`, `codex` or `both` gets a second opinion. The line `team: both` in a prompt still does. Text you pipe in goes with the question, and stopping the command ends the calls.
 - The source refresh and the hand-off of long Conductor turns are add-ons now, and work as before.
 
 ### Fixed
 
 - A saved line stays until you take it back. A new one could push out your oldest decision, and a decision ended after 180 days.
 - A project folder that was replaced by a link stopped every call. It counts as the same project now.
+- An install or update turned Codex hooks on for someone who had turned them off. They stay off, and the installer says how to turn them on.
 - `./install` repairs a Python environment that no longer starts, and `glow-up update` shows what Git said when it cannot pull.
 
 ### Removed

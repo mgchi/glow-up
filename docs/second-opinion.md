@@ -32,14 +32,17 @@ decision that is hard to undo, turn that on for a project:
 glow-up project add my-app ~/code/my-app --advisers on
 ```
 
-You can ask without an agent too. The question comes from the command line, a
-file or standard input:
+You can ask without an agent too. What you type, a file and what you pipe in go
+together as one question:
 
 ```sh
 glow-up ask both "Is a queue or a cron job better for a nightly export of 2 million rows?"
 glow-up ask claude --file question.md
-git diff | glow-up ask codex --effort high
+git diff | glow-up ask codex "What could break here?" --effort high
 ```
+
+Each answer shows as soon as it is there. When you stop the command, the calls
+end too.
 
 ## What the other model gets
 

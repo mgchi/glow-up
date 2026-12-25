@@ -26,7 +26,7 @@ If you work in one repository with Claude Code alone, they may be all you need.
   next Codex session.
 - **Your words.** A line is saved only when you typed it, and it stays until you
   take it back.
-- **Every line loads.** A session starts with all of them, up to 16,000
+- **Every line loads.** A session starts with all of them, up to 14,000
   characters, instead of an index to look things up in.
 
 In [our test](../evals/README.md), a new session on Opus 5.6 followed 25 of 30

@@ -19,7 +19,8 @@ guard checks the rest:
 It refuses a call that holds one of these, and names what it found:
 
 - **A credential**: an access token, a private key, or a password with its
-  name.
+  name. An example does not count, nor does one that a call only signs in with,
+  as in `-H "Authorization: Bearer $(cat token)"`.
 - **A private file**, by its path or as an attachment. Private are your context
   folder and the files and folders a project lists in its
   [settings](settings.md#projects).
@@ -35,16 +36,19 @@ your computer. It does not see:
 - Text that is encoded, compressed, translated or put in other words.
 - A program or script it does not know that sends something.
 - Fewer than 24 words of a note, or a private image.
-- The rest of a call it cannot check within seven seconds. It lets that call go
-  and tells you so.
+- What is in a folder that a call sends whole. It does refuse one that holds your
+  private folder.
+- A file that the same call makes first.
+- The rest of a text file after 8 MB, or of a call it cannot check within seven
+  seconds. It lets that call go and tells you so.
 
 A session with no hooks has no guard, such as one in Claude Code's safe mode, or
 in Codex before you approve the hooks.
 
 ## What it lets through for you
 
-The hook approves one command itself, so your client does not ask about it each
-time: a lone `glow-up remember`, which only saves a line you typed.
+In Claude Code the hook approves one command itself, so you are not asked about
+it each time: a lone `glow-up remember`, which only saves a line you typed.
 
 ## What is stored
 
