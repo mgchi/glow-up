@@ -14,13 +14,18 @@ PATTERNS = {
     'a URL with a password': re.compile(
         r'(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s/:@]*+:[^\s/@${}<>]{6,}@[^\s\'"]++'),
     'a private key': re.compile(r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:[^-]|-(?!----(?:BEGIN|END) ))*+-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----)?'),
-    # A value with a letter and a digit in it. One with a dot in it is code that reads the value from somewhere else.
+    # A name such as `DB_PASSWORD`, `dbPassword` or `JWT_SECRET`, and a value with a letter and a digit in it. One with a dot in it is code
+    # that reads the value from somewhere else.
     'a password or key': re.compile(
-        r'(?i)\b(?:api[_-]?key|(?:access|auth|refresh)[_-]?token|client[_-]?secret|(?:aws[_-]?)?secret[_-]?(?:access[_-]?)?key|password|passwd)'
+        r'(?i)(?:(?-i:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))'
+        r'(?:(?:api|secret(?:[_-]?access)?)[_-]?key(?:_base)?|(?:access|api|auth|refresh)[_-]?token|client[_-]?secret|password|passwd)'
+        r'|(?-i:(?<=[A-Z0-9]_)(?:SECRET|TOKEN)|(?:ENCRYPTION|PRIVATE|ROLE|SIGNING)_KEY))'
         r'\s*+(?:["\']\s*+)?[:=]\s*+["\']?(?=[A-Za-z+/_=-]{0,500}+[0-9])(?=[0-9+/_=-]{0,500}+[A-Za-z])[A-Za-z0-9+/_=-]{16,500}+(?=["\'\s,;)}]|$)'),
 }
 # What stands for a secret in an example, the words that a sample database is opened with, and the places where one runs on this computer.
-EXAMPLE = re.compile(r'(?i)x{5}|\*{3}|\.{3}|12345678|abcdefgh|example|placeholder|change[_-]?me|insecure|dummy|your[_-]')
+EXAMPLE = re.compile(r'(?i)x{5}|\*{3}|\.{3}|12345678|abcdefgh|example|placeholder|redacted|change[_-]?me|insecure|dummy|your[_-]')
+# How the name of a key starts that every visitor of a web page can read.
+PUBLIC = re.compile(r'(?:PUBLIC|VITE|REACT_APP|GATSBY)_\w*$')
 SAMPLE = re.compile(r'(?i)\A[^:]*://[^\s/:@]*:(?:(?:my|your)?[_-]?(?:pass(?:word|wd)?|pwd|secret|postgres(?:ql)?|mysql|admin|user(?:name)?)[_-]?\d{0,4}@'
                     r'|[^@]*@(?:localhost|127\.[\d.]+|0\.0\.0\.0|\[::1\]|host\.docker\.internal|db|database|postgres(?:ql)?|mysql|mariadb|mongo(?:db)?|redis'
                     r'|rabbitmq)(?![\w.-]))')
@@ -30,9 +35,10 @@ REMOVED = '[REDACTED]'
 
 def found(text: str) -> dict[str, str]:
     """Each credential in a text, with what kind it is."""
+    values = {kind: {match.group() for match in pattern.finditer(text) if not PUBLIC.search(text, max(0, match.start() - 50), match.start())}
+              for kind, pattern in PATTERNS.items()}
     # Of a URL, only what comes before the host can be an example.
-    return {value: kind for kind, pattern in PATTERNS.items() for value in {match.group() for match in pattern.finditer(text)}
-            if not EXAMPLE.search(value.split('@')[0]) and not SAMPLE.match(value)}
+    return {value: kind for kind, all_of_it in values.items() for value in all_of_it if not EXAMPLE.search(value.split('@')[0]) and not SAMPLE.match(value)}
 
 
 def redact(text: str) -> str:

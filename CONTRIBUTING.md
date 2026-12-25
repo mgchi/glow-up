@@ -48,7 +48,7 @@ CI runs both on every pull request.
 | `runtime/session_text.py` | The text a session starts with |
 | `runtime/context_store.py` | Settings, projects and saved lines |
 | `runtime/typed_text.py` | Which part of a prompt the user typed |
-| `runtime/guard.py`, `runtime/commits.py`, `runtime/credentials.py`, `runtime/passages.py` | The guard |
+| `runtime/guard.py`, `runtime/shell.py`, `runtime/commits.py`, `runtime/credentials.py`, `runtime/passages.py` | The guard |
 | `runtime/second_opinion.py` | `glow-up ask` |
 | `runtime/operating_config.py` | `glow-up config` |
 | `runtime/codex_trust.py` | What Glow Up writes in Codex's own settings |

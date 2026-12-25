@@ -68,6 +68,29 @@ class UnstagedTests(CommitTests):
             'git add ~/code/my-app/.env', 'git add $FILES', 'git add $(git ls-files -o)', 'git ls-files -o | xargs git add', 'git add {.env,folder}', 'for name in .env x; do git add "$name"; done',
             'git add --pathspec-from-file=list.txt', 'find . -type f -exec git add {} +', "find . -name '.e*' -exec git add {} \\;", 'git add -u && git add .env')), "bash <<'EOF'\ngit add -A\nEOF\ngit commit -m Public")
 
+    def test_only_the_files_that_an_add_takes_where_it_runs(self) -> None:
+        self.write(self.app / 'scratch.txt', f'KEY={TOKEN}\n')
+        self.write(self.app / 'packages/ui/page.md', 'My own page.\n')
+        self.repository('site')
+        self.write(self.home / 'code/site/page.md', 'My own page.\n')
+        for ways in ('cd packages/ui && git add . && git commit -m Public', 'cd ../site && git add -A && git commit -m Public', 'cd ../site; git add -A; git commit -m Public', 'git -C ../site add -A && git -C ../site commit -m Public',
+                     'git -C packages/ui add . && git commit -m Public', '(cd ../site && git add -A && git commit -m Public)', 'pushd ../site && git add -A && git commit -m Public'):
+            self.assert_goes(ways)
+        self.assert_stopped(CREDENTIAL, '(cd packages/ui && make) && git add . && git commit -m Public', 'cd packages/ui && make; cd ../.. && git add . && git commit -m Public', 'pushd ../site; popd; git add . && git commit -m Public',
+                            'cd packages/ui && git add -A && git commit -m Public', 'cd ../site && git pull; cd - && git add -A && git commit -m Public', 'cd "$SOMEWHERE" && git add -A && git commit -m Public')
+        self.write(self.home / 'code/site/page.md', PASSAGE)
+        self.assert_stopped(f'{WORDS} note.md, which is private, in page.md', 'cd ../site && git add -A && git commit -m Public', 'cd packages/ui && cd ../../../site && git add . && git commit -m Public')
+
+    def test_a_repository_that_an_option_names(self) -> None:
+        self.write(self.app / 'tracked.md', PASSAGE)
+        ways = ('git --git-dir=code/my-app/.git --work-tree=code/my-app commit -am Public', f'git --git-dir {self.app}/.git --work-tree {self.app} commit -am Public', 'git -C code --git-dir=my-app/.git --work-tree=my-app commit -am Public')
+        self.assert_stopped(WORDS, *ways, cwd=self.home)
+        self.write(self.app / 'tracked.md', 'My own notes, with one more line.\n')
+        self.assert_goes(*ways, cwd=self.home)
+
+    def test_a_value_for_a_test_is_not_in_the_commit_that_follows(self) -> None:
+        self.assert_goes(f'SECRET_KEY={TOKEN} pytest -q && git add folder && git commit -m Public', f"API={TOKEN} make 2>&1 | tail -3; git commit -m 'docs: notes' && git push")
+
     def test_text_that_the_last_commit_holds_is_not_new_on_disk(self) -> None:
         self.write(self.app / 'tracked.md', PASSAGE)
         self.commit_all('Holds the words')

@@ -126,6 +126,45 @@ class PushTests(CommitTests):
     def test_a_folder_that_is_no_repository(self) -> None:
         self.assert_goes('git push', 'git commit -m x', cwd=self.home)
 
+    def test_a_file_that_git_takes_for_text_and_that_holds_a_nul(self) -> None:
+        # Git looks for one in the first 8,000 bytes only. A NUL must not end what the check reads of a commit.
+        self.write(self.app / 'settings.py', f'KEY = "{TOKEN}"\n')
+        self.commit_all('Holds one')
+        git(self.app, 'rm', '-q', 'settings.py')
+        (self.app / 'page.pdf').write_bytes(b'plain line\n' * 800 + b'\0x\0\0y\0' * 20)
+        self.commit_all('A file of another program')
+        self.assert_stopped('A commit that this push would send adds an access token in settings.py', 'git push')
+        self.write(self.app / 'line.txt', 'plain line\n' * 800 + f'\0 Use {TOKEN} here.\n')
+        git(self.app, 'add', '-A')
+        self.assert_stopped(CREDENTIAL, 'git commit -m Public')
+
+    def test_a_file_cannot_pass_for_a_commit(self) -> None:
+        # What the check would take for the number of a commit reaches Git, where this option runs a program.
+        proof = self.home / 'proof'
+        (self.app / 'crafted.txt').write_bytes(b'plain line\n' * 800 + f'\0-Otouch${{IFS}}{proof};\0x\0\n{TOKEN}\n'.encode())
+        self.commit_all('Crafted')
+        self.assert_stopped('adds an access token in crafted.txt', 'git push')
+        self.assertFalse(proof.exists())
+
+    def test_the_message_of_a_tag(self) -> None:
+        for name, text in (('v1', f'Use {TOKEN} here.'), ('v2', PASSAGE)):
+            git(self.app, 'tag', '-a', name, '-m', text)
+        self.assert_stopped('The message of refs/tags/v1, which this push would send,', 'git push origin v1', 'git push origin refs/tags/v1')
+        self.assert_stopped('The message of refs/tags/v2, which this push would send,', 'git push origin v2')
+        self.assert_goes('git push', 'git push origin main')
+
+    def test_only_the_repository_that_it_runs_in(self) -> None:
+        self.write(self.app / 'fresh.md', PASSAGE)
+        self.commit_all('Holds the words')
+        self.repository('site')
+        for name in ('site', 'my-app'):
+            self.write(self.home / 'code' / name / 'page.md', 'My own page.\n')
+            self.commit_all('A page', self.home / 'code' / name)
+        self.assert_goes('cd ../site && git push', 'git -C ../site push', 'git -C .. -C site push', 'git --git-dir=../site/.git push', '(cd ../site; git push -u origin main)', 'gh repo create site --public --source=../site --push')
+        self.assert_stopped(WORDS, 'cd ../site && git pull; cd ../my-app && git push', '(cd ../site && make) && git push', 'cd ../site || git push', f'cd ../site; git --git-dir={self.app}/.git push',
+                            'cd ../site && gh repo create my-app --public --source ../my-app --push', 'cd ../site && gh repo create my-app --public --source=../my-app --push', 'cd "$SOMEWHERE" && git push')
+        self.assert_stopped(WORDS, 'cd code/my-app && git push', 'git -C code/my-app push', cwd=self.home)
+
 
 class PrivateRepositoryTests(CommitTests):
     """A repository in the private folders may hold the notes, and go to a private repository on GitHub."""
@@ -153,6 +192,7 @@ class PrivateRepositoryTests(CommitTests):
         self.commit_all('Notes', self.context)
         self.assert_goes('git push', 'git push -u origin main', cwd=self.context)
         self.assertEqual(self.seen[0][-3:], ['repos/example/private-notes', '--jq', '.private'])
+        self.assert_goes('git add . && git commit -m "notes(linear): add what we decided"', f"git commit -a -F - <<'EOF'\n{PASSAGE}\nEOF", f'git commit --allow-empty -m "{PASSAGE}"', cwd=self.context)
         self.write(self.context / 'current.md', TOKEN)
         self.assert_stopped(CREDENTIAL, 'git add -A && git commit -m Private', cwd=self.context)
         self.commit_all('Holds one', self.context)

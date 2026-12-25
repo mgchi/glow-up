@@ -8,12 +8,13 @@ import sys
 import time
 from pathlib import Path
 
-# The client's own tools that send nothing. A shell command is looked at more closely, and every other tool may send.
-LOCAL = {'Agent', 'AskUserQuestion', 'BashOutput', 'Edit', 'EnterPlanMode', 'EnterWorktree', 'ExitPlanMode', 'ExitWorktree', 'Glob', 'Grep',
-         'KillBash', 'KillShell', 'LS', 'LSP', 'ListMcpResourcesTool', 'MultiEdit', 'NotebookEdit', 'NotebookRead', 'Read', 'ScheduleWakeup',
-         'Skill', 'StructuredOutput', 'Task', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TodoRead',
-         'TodoWrite', 'ToolSearch', 'Write', 'apply_patch', 'list_dir', 'read_file', 'request_user_input', 'spawn_agent', 'update_plan',
-         'view_image', 'wait'}
+# The client's own tools that send nothing, or only to another agent of the user. A shell command is looked at more closely, and every other tool may send.
+LOCAL = {'Agent', 'AskUserQuestion', 'BashOutput', 'CronCreate', 'CronDelete', 'CronList', 'Edit', 'EnterPlanMode', 'EnterWorktree',
+         'ExitPlanMode', 'ExitWorktree', 'Glob', 'Grep', 'KillBash', 'KillShell', 'LS', 'LSP', 'ListAgents', 'ListMcpResourcesTool',
+         'MultiEdit', 'NotebookEdit', 'NotebookRead', 'Read', 'ReportFindings', 'ScheduleWakeup', 'SendMessage', 'Skill', 'StructuredOutput',
+         'Task', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskOutput', 'TaskStop', 'TaskUpdate', 'TeamCreate', 'TeamDelete', 'TodoRead',
+         'TodoWrite', 'ToolSearch', 'Workflow', 'Write', 'apply_patch', 'close_agent', 'list_dir', 'read_file', 'request_user_input',
+         'resume_agent', 'send_input', 'spawn_agent', 'update_plan', 'view_image', 'wait'}
 # The client lets a call through when a hook takes ten seconds.
 SECONDS = 7.0
 # A client reports a finished background task as a prompt that nobody typed.

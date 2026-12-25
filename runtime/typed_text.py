@@ -3,6 +3,7 @@
 import re
 
 _TAG_START = re.compile(r"<(\/?)([^\W\d][\w-]*)\b")
+_OPENING_TAG = re.compile(r"<[\s\\]*[^\W\d]")
 _CLOSING_TAG = re.compile(r"<[\s\\]*/\s*([^\W\d][\w-]*)\b")
 # What follows the name of a well-formed opening tag: the rest of a dotted name, attributes,
 # then `>` or `/>`, over one line or several. A slash that ends a bare value, as in
@@ -44,13 +45,22 @@ def _well_formed(prompt: str, raw: str, start: int, tag: re.Match[str]) -> re.Ma
     return rest
 
 
+def _quotation(line: str) -> bool:
+    """Tell a line that quotes someone from one that starts with a word or two in quotes."""
+    if not line.startswith(('"', "'")):
+        return line.startswith(">")
+    end = line.find(line[0], 1)
+    return end < 0 or 2 * end > len(line)
+
+
 def direct_user_text(prompt: str, *, complete: bool = False) -> str:
     """Keep unquoted top-level prose for literal evidence checks.
 
     Every opening tag quotes what follows. With `complete=True`, an opening tag that
     no later closing tag names is ordinary text instead, so `Vec<String>`, a
-    placeholder, or a bare `<br>` quotes nothing. Leave it off for text that storage
-    may have cut or redacted, because the closing tag can be what was lost.
+    placeholder, or a bare `<br>` quotes nothing. Neither does a closing tag without
+    any opening one before it, or `<Spinner />` in a sentence. Leave it off for text
+    that storage may have cut or redacted, because the other tag can be what was lost.
 
     A tag normally has to fit on its line and start its name with an ASCII letter. A
     well-formed tag may also run over several lines, or start its name with any letter
@@ -59,6 +69,7 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
     # Closing tags are found in the raw text and in loose spellings, so a fence, an escaped
     # slash, a case change, or broken markup cannot hide one. Each name keeps its last position.
     closing = {match.group(1).casefold(): match.start() for match in _CLOSING_TAG.finditer(prompt)}
+    first = opening.start() if (opening := _OPENING_TAG.search(prompt)) else len(prompt)
     result: list[str] = []
     fence = ""
     tags: list[str] = []
@@ -101,16 +112,21 @@ def direct_user_text(prompt: str, *, complete: bool = False) -> str:
             if closes:
                 if tags and tags[-1] == name:
                     tags.pop()
+                elif complete and start + match.start() < first:
+                    continue
                 else:
                     malformed = True
             elif not (clean[1] if clean else raw[end - 1] == "/"):
                 if complete and closing.get(name.casefold(), -1) < start + match.start():
                     continue
                 tags.append(name)
+            elif complete and clean and line != raw[match.start():finish] and finish <= len(raw):
+                position = finish
+                continue
             quoted = True
             position = finish
             inside = max(inside, start + finish)
-        if quoted or tags or malformed or code or line.startswith((">", '"', "'")):
+        if quoted or tags or malformed or code or _quotation(line):
             result.append("")
             continue
         result.append(line)

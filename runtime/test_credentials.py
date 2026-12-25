@@ -40,7 +40,7 @@ class CredentialTests(unittest.TestCase):
         # The first two are the names of styles in every notebook that shows a scikit-learn model.
         self.assert_kinds('', 'sk-' + 'toggleable__label-arrow', 'sk-' + 'estimator-doc-link-hover', 'sk-' + 'x' * 32, 'sk-' + '1234567890abcdef' * 2, 'ghp' + '_' + 'X' * 36, 'github' + '_pat_your_token_goes_here_1',
                           'xox' + 'b-your-bot-token', 'AKIA' + 'IOSFODNN7' + 'EXAMPLE', KEY + '=change-me-in-production-1', 'SECRET' + '_KEY = "django-insecure-' + VALUE + '"')
-        for word in (NAME, NAME.upper(), 'secret', 'postgres', f'your-{NAME}', f'my{NAME}1', 'changeme', 'example1', 'xxxxxxxx'):
+        for word in (NAME, NAME.upper(), 'REDACTED', '[redacted]', 'secret', 'postgres', f'your-{NAME}', f'my{NAME}1', 'changeme', 'example1', 'xxxxxxxx'):
             self.assert_kinds('', url(word, 'host:5432'))
         for host in ('localhost', 'localhost:5432', '127.0.0.1', 'db', 'postgres:5432', 'host.docker.internal'):
             self.assert_kinds('', url(VALUE[:9], host))
@@ -64,6 +64,14 @@ class CredentialTests(unittest.TestCase):
         # Code and prose that hold no value. Glow Up 0.3 took most of these for a password.
         self.assert_kinds('', f'{NAME} = os.environ["DATABASE_WORD_1"]', f'{NAME}=settings.database.word1', f'{NAME}=correct-horse-battery-staple', f'{NAME}: ${{DATABASE_WORD}}',
                           f'{KEY}=your-key-goes-here-please', f'{NAME}={"1234567890" * 2}', f'{NAME}={"-" * 20}')
+
+    def test_the_usual_names_in_a_file_of_secrets(self) -> None:
+        for name in ('DB_PASSWORD', 'SENDGRID_API_KEY', 'TWILIO_AUTH_TOKEN', 'GITHUB_CLIENT_SECRET', 'STRIPE_SECRET_KEY', 'JWT_SECRET', 'STRIPE_WEBHOOK_SECRET', 'GITHUB_TOKEN', 'TELEGRAM_BOT_TOKEN', 'CLOUDFLARE_API_TOKEN',
+                     'SUPABASE_SERVICE_ROLE_KEY', 'ENCRYPTION_KEY', 'SECRET_KEY_BASE', 'secret_key_base', 'db_password', 'dbPassword', 'stripeApiKey', 'MY_NEXTAUTH_SECRET'):
+            self.assert_kinds('a password or key', f'{name}={VALUE}', f'export {name}="{VALUE}"', f'"{name}": "{VALUE}"', f'{name}: {VALUE}')
+        # What code and pages say of one, a key for every visitor of a page, and names of other things.
+        self.assert_kinds('', f'NEXT_PUBLIC_SEARCH_API_KEY={VALUE}', f'VITE_API_KEY={VALUE}', f'csrf_token={VALUE}', f'page_token: {VALUE}', 'private_key: PKCS7PrivateKeyTypes', f'CACHE_KEY=node-modules-{VALUE}',
+                          'DB_PASSWORD=$DB_PASSWORD_1', 'JWT_SECRET=${JWT_SECRET_1}', 'JWT_SECRET=process.env.JWT_SECRET_1', f'DB_PASSWORD={VALUE[:9]}', 'GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN_1 }}', f'TOKEN_{VALUE}')
 
     def test_a_text_without_what_the_environment_holds(self) -> None:
         held = {'MADE_UP_API_KEY': 'held "value" 1', 'MADE_UP_SECRET': 'line one\nline two of it', 'MADE_UP_NAME': 'a public name', 'SHORT_TOKEN': 'on'}

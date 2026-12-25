@@ -6,6 +6,7 @@ import re
 import sqlite3
 import time
 import zlib
+from bisect import bisect_left
 from collections.abc import Iterator
 from itertools import accumulate, batched
 from pathlib import Path
@@ -15,7 +16,10 @@ from context_store import Settings, Store
 # A passage is this many words in a row and at least this long. The index holds every fourth one of a note and a text is
 # searched for all of its own, so 27 words copied from a note are always found.
 WINDOW, LEAST, STEP = 24, 120, 4
-WORDS = re.compile(r'[^\W_]+')
+# Chinese and Japanese put no blank between two words, so each of their characters counts as one, and a passage takes 40 of them.
+ALONE = '\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff'
+WORDS = re.compile(rf'[{ALONE}]|[^\W_{ALONE}]+')
+MARKUP = re.compile(r'</?[a-z][a-z0-9]{0,15}(?:\s[^<>]{0,500})?/?>|&#?\w{2,8};')
 LARGEST = 8 * 1024 * 1024
 INDEX = 'guard-index.sqlite3'
 # What the index holds. Another number makes it anew.
@@ -24,12 +28,17 @@ SAVED = 'your saved lines'
 
 
 def hashes(text: str, step: int = 1) -> Iterator[int]:
-    words = WORDS.findall(text.casefold())
-    ends = list(accumulate(map(len, words), initial=0))
+    text = text.casefold()
+    words = WORDS.findall(MARKUP.sub(' ', text) if '<' in text or '&' in text else text)
+    # A letter of Hindi, Thai, Korean or Chinese says as much as three of these, so there a passage may take more words to be long enough.
+    ends = list(accumulate((len(word) + 1 if word < '\u0900' else 3 * len(word) for word in words), initial=0))
     for start in range(0, len(words) - WINDOW + 1, step):
-        if ends[start + WINDOW] - ends[start] + WINDOW - 1 >= LEAST:
-            passage = ' '.join(words[start:start + WINDOW]).encode()
-            yield int.from_bytes(hashlib.blake2b(passage, digest_size=8).digest(), signed=True)
+        end = start + WINDOW
+        if ends[end] - ends[start] <= LEAST:
+            if words[start] < '\u0900' or (end := bisect_left(ends, ends[start] + LEAST)) == len(ends):
+                continue
+        passage = ' '.join(words[start:end]).encode()
+        yield int.from_bytes(hashlib.blake2b(passage, digest_size=8).digest(), signed=True)
 
 
 def text_of(path: Path) -> str:

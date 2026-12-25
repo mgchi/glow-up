@@ -40,6 +40,19 @@ class SavedFromAPromptTests(Sandbox):
             with self.assertRaisesRegex(Problem, "typed no such line in the last 7 days"):
                 typed(self.store, line)
 
+    def test_a_tag_or_a_quoted_word_in_a_sentence_quotes_nothing(self) -> None:
+        for line in ("Always use <Spinner /> while data loads, never a text.", "Remove the extra </div> in every header.", '"pnpm test" is how we run the tests here.', "'main' is the branch that we release from."):
+            for prompt in (line, f"Fix the page.\n{line}\n{LINE}"):
+                with self.subTest(prompt=prompt):
+                    self.store.record_prompt(prompt)
+                    for typed_line in (line, prompt.splitlines()[-1]):
+                        self.assertEqual(typed(self.store, typed_line)[0], self.store.prompts()[0][0])
+
+    def test_a_quotation_with_its_source_is_no_typed_line(self) -> None:
+        for prompt in (f'"{LINE}" - Sam', f"'{LINE}' says the guide.", f"use Vec<String> here and remove </div>\n{LINE}", f"<tool>\nUse <Spinner /> here.\n{LINE}\n</tool>", f"<Quote\n  text='{LINE}'\n/>"):
+            with self.subTest(prompt=prompt):
+                self.assert_not_typed(prompt)
+
     def test_the_newest_prompt_with_the_line_is_named(self) -> None:
         for _ in range(2):
             self.store.record_prompt(LINE)

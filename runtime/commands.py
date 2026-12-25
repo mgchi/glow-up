@@ -33,8 +33,8 @@ LONGEST = 1200
 # A line says the same with and without these around it.
 ENDS = ' .,;:!?。！？"\'`*_()-'
 CLIENTS = {'claude': 'Claude Code', 'codex': 'Codex'}
-# How long a question that is there already waits for what may be piped in with it.
-INPUT_SECONDS = 30
+# After how long a command says that it waits for what is piped in.
+INPUT_SECONDS = 5
 # Commands of earlier releases. A session that began before an update still knows them.
 RETIRED = {
     **dict.fromkeys(('begin', 'finish', 'collect', 'refresh', 'cleanup', 'cooldown'), 'It is not needed any more, and nothing takes its place.'),
@@ -151,9 +151,12 @@ def remember(settings_path: Path, folder: Path, options: argparse.Namespace) -> 
         raise Problem('A key is lowercase letters, digits, dots, hyphens and underscores, such as test-command.')
     source, whole = typed(store, line)
     # A wording, and a part of a sentence, can leave out what the user meant, so a session gets their whole sentence too.
-    both = f'{text} (typed: "{whole}")'
-    if level(whole).strip(ENDS) not in level(text) and len(both) <= LONGEST:
-        text = both
+    both, left_out = f'{text} (typed: "{whole}")', False
+    if level(whole).strip(ENDS) not in level(text):
+        left_out = len(both) > LONGEST
+        if left_out and not options.wording:
+            raise Problem(f'The user typed this in a sentence of {len(whole):,} characters, which is too long to keep whole. Give all that it says in a shorter form with --as.')
+        text = text if left_out else both
     project, added = settings.project_at(folder), False
     if not project and not options.everywhere:
         if not git_store(folder.resolve()):
@@ -182,6 +185,8 @@ def remember(settings_path: Path, folder: Path, options: argparse.Namespace) -> 
                               'drop one with glow-up forget <key>. glow-up status lists them.')
             store.save(scope, key, text, whole[:2400], source)
             print(f'Saved for {"every project" if scope == PERSONAL else scope}: {text} [{key}]')
+            if left_out:
+                print('The sentence that it is from is too long to keep with it, so make sure that this wording says all of it.')
             leaving = {saved for saved in leaving if (saved.scope, saved.key) != (scope, key)}
         for saved in leaving:
             store.forget(saved.scope, saved.key)
@@ -280,16 +285,16 @@ def project_command(settings_path: Path, folder: Path, options: argparse.Namespa
         print(f'To fix: {warning}')
 
 
-def piped(seconds: float | None) -> str:
+def piped(needed: bool) -> str:
     """What comes on standard input, which an agent's client may leave open without ever writing to it."""
     if sys.stdin is None or sys.stdin.isatty():
         return ''
     # A shell pipes through a pipe or a file, and never through a socket.
-    if seconds and not any(kind(os.fstat(sys.stdin.fileno()).st_mode) for kind in (stat.S_ISFIFO, stat.S_ISREG)):
+    if not needed and not any(kind(os.fstat(sys.stdin.fileno()).st_mode) for kind in (stat.S_ISFIFO, stat.S_ISREG)):
         return ''
-    if not select.select([sys.stdin], [], [], seconds)[0]:
-        print(f'Nothing came on standard input within {seconds:g} seconds, so the question goes without it.', file=sys.stderr)
-        return ''
+    if not select.select([sys.stdin], [], [], INPUT_SECONDS)[0]:
+        # A test run in a pipe can take minutes, and a question without it is paid for as well.
+        print('Glow Up waits for what is piped in' + ('.' if needed else ', and asks once it is there. To ask without it, add </dev/null.'), file=sys.stderr, flush=True)
     # More than any question may hold.
     return sys.stdin.buffer.read(2_000_000).decode('utf-8', errors='replace')
 
@@ -297,7 +302,7 @@ def piped(seconds: float | None) -> str:
 def ask(settings_path: Path, folder: Path, options: argparse.Namespace) -> int:
     from second_opinion import opinions
     texts = [options.question or '', options.file.expanduser().read_text(encoding='utf-8', errors='replace') if options.file else '']
-    texts.append(piped(INPUT_SECONDS if ''.join(texts).strip() else None))
+    texts.append(piped(not ''.join(texts).strip()))
     question = '\n\n'.join(text.strip('\n') for text in texts if text.strip())
     given = {'model': options.model, 'effort': options.effort}
     return 0 if opinions(Settings(settings_path), folder, options.who, question, given, options.timeout, lambda text: print(text, flush=True)) else 1
@@ -338,11 +343,11 @@ def update() -> int:
 
 def privacy(settings_path: Path, folder: Path) -> None:
     """The guard's look at what is staged, for a Git hook of your own."""
-    from commits import check_commit
+    from commits import Repository, check_commit
     from guard import Guard, Refusal
     guard = Guard(Settings(settings_path), folder)
     try:
-        check_commit(guard, folder, '')
+        check_commit(guard, Repository(str(folder)))
     except Refusal as refusal:
         raise Problem(f'Glow Up stopped this commit. {refusal}') from None
     print(guard.unfinished or 'What is staged holds no private passage and no credential.')

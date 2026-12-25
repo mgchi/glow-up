@@ -202,6 +202,14 @@ class RememberTests(Sandbox):
         self.assertEqual(self.saved(), [])
 
 
+    def test_a_sentence_too_long_to_keep_is_not_cut_without_a_word(self) -> None:
+        self.types('Ship on Friday, ' + 'and then the next part, ' * 60 + 'but never in the last week of a quarter.')
+        self.assertIn('Give all that it says in a shorter form with --as.', self.glow_up('remember', 'Ship on Friday', status=1))
+        self.assertEqual(self.saved(), [])
+        said = self.glow_up('remember', 'Ship on Friday', '--as', 'Ship on Fridays, except in the last week of a quarter.')
+        self.assertIn('make sure that this wording says all of it', said)
+        self.assertEqual([text for _, _, text in self.saved()], ['Ship on Fridays, except in the last week of a quarter.'])
+
     def test_a_damaged_store_is_named(self) -> None:
         self.write(self.context / 'local/state.sqlite3', 'This is no database. ' * 100)
         for words in (('status',), ('remember', SHIP), ('forget', 'one')):

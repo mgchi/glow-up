@@ -18,6 +18,7 @@ Glow Up is less than half its size, answers a tool call about seven times as fas
 ### Fixed
 
 - A saved line stays until you take it back. A new one could push out your oldest decision, and a decision ended after 180 days.
+- The guard let a passage of a note in Chinese, Japanese, Korean, Thai or Hindi go, and a password or key with a name such as `DB_PASSWORD` or `JWT_SECRET`. It stops both now.
 - A project folder that was replaced by a link stopped every call. It counts as the same project now.
 - An install or update turned Codex hooks on for someone who had turned them off. They stay off, and the installer says how to turn them on.
 - `./install` repairs a Python environment that no longer starts, and `glow-up update` shows what Git said when it cannot pull.

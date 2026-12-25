@@ -11,7 +11,7 @@ computer passes at once: reading, editing, searching, building, testing. The
 guard checks the rest:
 
 - Shell commands with a program that can send, such as `curl`, `gh`, `ssh` or
-  `aws`, and code that opens a connection.
+  `aws`, and code that opens a connection. A request to `localhost` passes.
 - `git commit`, for what it would add, and `git push`, for the commits that no
   remote has yet.
 - Every other tool, such as a web request or an MCP server.
@@ -24,7 +24,8 @@ It refuses a call that holds one of these, and names what it found:
 - **A private file**, by its path or as an attachment. Private are your context
   folder and the files and folders a project lists in its
   [settings](settings.md#projects).
-- **A passage of your notes or saved lines**: 24 words in a row or more.
+- **A passage of your notes or saved lines**: 24 words in a row or more, or 40
+  characters of Chinese or Japanese.
 
 If it is wrong about a call, run the command in a terminal of your own.
 
@@ -34,11 +35,12 @@ The guard lowers the risk of a leak. It is no sandbox, so review what leaves
 your computer. It does not see:
 
 - Text that is encoded, compressed, translated or put in other words.
-- A program or script it does not know that sends something.
-- Fewer than 24 words of a note, or a private image.
+- A program it does not know that sends something.
+- A shorter passage of a note, or a private image.
 - What is in a folder that a call sends whole. It does refuse one that holds your
   private folder.
-- A file that the same call makes first.
+- What a program writes to a file in the same call, or a file whose name only the
+  shell works out.
 - The rest of a text file after 8 MB, or of a call it cannot check within seven
   seconds. It lets that call go and tells you so.
 

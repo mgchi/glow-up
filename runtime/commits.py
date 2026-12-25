@@ -5,28 +5,37 @@ import re
 import subprocess
 import tempfile
 import threading
-from itertools import batched
-from pathlib import Path
+from collections import namedtuple
+from collections.abc import Sequence
+from fnmatch import fnmatch
 
 import credentials
-from guard import GIT_SECONDS, GIT_START, MAX_DIFF, MOVES, PARTS, RUNS, STEPS, VALUE, GIT, Guard, Refusal, tokens
+from guard import GIT_SECONDS, MAX_DIFF, Flow, Guard, Refusal, copies, roles
+from shell import MARK, Command, Shell, located
 
 # `git replace` can show one object in place of another, and a setting can hand a diff to another program.
 READ = ('git', '--no-replace-objects', '-c', 'core.quotePath=false')
 DIFF = ('-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/')
-INIT = re.compile(rf'{RUNS}{GIT_START}init\b')
-STAGES = re.compile(rf'{RUNS}{GIT_START}(?P<stages>add|stage|commit)(?![\w.-])')
-# What `git commit` is told that names no file it takes. `-am` stages too.
-SAYS = re.compile(rf'\s(?:-([a-zA-Z]*?)[mFcCt]|--(?:message|file|author|date|trailer|cleanup|reuse-message|reedit-message|fixup|squash|template))[\s=]*{VALUE}')
-# A name that the shell or another command works out may be any.
-ANY = re.compile(r'[$`]|\{(?=[^{}\s]*+\})(?:\}|[^{}\s]*?(?:,|\.\.))|\b(?:xargs|parallel)\b|--pathspec-from-file')
+# What becomes of the values that `git commit` and `git tag` take: a message, a file with one, or neither.
+LETTERS = {'m': 'says', 'F': 'goes', 't': 'goes', 'c': 'stays', 'C': 'stays', 'S': '', 'u': ''}
+OPTIONS = {'message': 'says', 'trailer': 'says', 'file': 'goes', 'template': 'goes',
+           **dict.fromkeys(('author', 'date', 'cleanup', 'reuse-message', 'reedit-message', 'fixup', 'squash', 'pathspec-from-file'), 'stays')}
+GOES_ON = {'am', 'cherry-pick', 'merge', 'rebase', 'revert'}
 GITHUB = re.compile(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?')
 
 
-def output(guard: Guard, place: Path, *words: str, failed: str = '') -> str:
+# Where Git runs, with the options that name another repository than the one it finds there.
+Repository = namedtuple('Repository', 'place options', defaults=[()])
+# A Git command of a script, with the repositories it may mean.
+Call = namedtuple('Call', 'command verb words repositories unsure')
+# What a command takes from the disk: every file or the ones under some paths, new ones too, and the ones that Git ignores.
+Stage = namedtuple('Stage', 'every paths adds forced')
+
+
+def output(guard: Guard, repository: Repository, *words: str, failed: str = '') -> str:
     """What Git prints, as far as there is time and room for it. Nothing where Git finds no repository. `failed` is what to tell then."""
     try:
-        process = subprocess.Popen([*READ, '-C', str(place), *words], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen([*READ, '-C', repository.place, *repository.options, *words], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
         return ''
     late = threading.Event()
@@ -63,7 +72,7 @@ def changes(diff: str) -> tuple[dict[str, list[str]], list[str]]:
     return gained, lost
 
 
-def fresh(guard: Guard, place: Path, diff: str, mine: bool, more: dict[str, list[str]] | None = None, bases: list[str] | None = None) -> dict[object, str]:
+def fresh(guard: Guard, repository: Repository, diff: str, mine: bool, more: dict[str, list[str]] | None = None, bases: Sequence[str] | None = None) -> dict[object, str]:
     """What a diff adds that must not be there, and that none of its bases holds yet. `mine` is a repository of private notes."""
     def matches(text: str) -> dict[object, str]:
         found: dict[object, str] = dict(credentials.found(text))
@@ -81,111 +90,167 @@ def fresh(guard: Guard, place: Path, diff: str, mine: bool, more: dict[str, list
         return found
     holders = {name: found.keys() & matches('\n'.join(lines)).keys() for name, lines in gained.items()}
     # Text that another file of the repository holds already is no news either.
-    lines = [line.strip() for name, held in holders.items() if held for line in gained[name] if 20 <= len(line.strip()) < 4000][:300]
+    lines = [line.strip() for name, held in holders.items() if held for line in gained[name] if 20 <= len(line.strip()) < 2000][:200]
     lines += [value for value in found if isinstance(value, str) and '\n' not in value]
     if bases is None:
-        bases = ['HEAD', *output(guard, place, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').split()]
-    if lines and bases:
-        for value in matches(output(guard, place, 'grep', '-hIF', *(word for line in lines for word in ('-e', line)), *bases, '--', ':/')):
+        bases = ['HEAD', *output(guard, repository, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD').split()]
+    # No argument of a program can hold a NUL.
+    if bases and (words := [word for line in lines if '\0' not in line for word in ('-e', line)]):
+        for value in matches(output(guard, repository, 'grep', '-hIF', *words, *bases, '--', ':/')):
             found.pop(value, None)
     return {value: kind + next((f' in {name}' for name, held in holders.items() if name and value in held), '') for value, kind in found.items()}
 
 
-def repository(guard: Guard, place: Path) -> tuple[str, bool]:
+def top_of(guard: Guard, repository: Repository) -> tuple[str, bool]:
     """The top of the repository a folder is in, and whether it lies in the private folders."""
-    top = output(guard, place, 'rev-parse', '--show-toplevel').rstrip('\n')
-    return top, bool(top) and guard.private(os.path.realpath(top))
+    if repository not in guard.tops:
+        top = output(guard, repository, 'rev-parse', '--show-toplevel').rstrip('\n')
+        guard.tops[repository] = top, bool(top) and guard.private(os.path.realpath(top))
+    return guard.tops[repository]
 
 
-def staging(script: str) -> list[tuple[str, bool, str]]:
-    """Each command of a script that stages files or commits: its name, whether something else works out what it takes, and what comes after
-    the name, without a message."""
-    found = []
-    for step in STEPS.findall(MOVES.sub(' ', script)):
-        if match := STAGES.search(step):
-            rest = SAYS.sub(lambda said: f' -{said[1]} ' if said[1] else ' ', step[match.end():])
-            found.append((match['stages'], bool(ANY.search(match[0] + rest)), rest))
-    return found
+def call_of(shell: Shell, command: Command) -> Call | None:
+    """What a command asks of Git."""
+    words, unsure = command.words, command.unsure
+    values = [shell.expand(word)[0] for word in words]
+    if command.program == 'gh' and values[:2] == ['repo', 'create'] and '--push' in values:
+        source = next((value.partition('=')[2] or after for value, after in zip(values, [*values[1:], '']) if re.match('--source(?:=|$)|-s$', value)), '.')
+        return Call(command, 'push', [], [Repository(located(source, folder)) for folder in command.folders], unsure)
+    if command.program != 'git':
+        return None
+    at, moves, named = 0, [], []
+    while at < len(values) and values[at][:1] == '-':
+        name, equals, value = values[at].partition('=')
+        if name[:2] == '-C' and name[2:]:
+            name, equals, value = '-C', '=', values[at][2:]
+        if name in ('-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env') and not equals:
+            at += 1
+            value = values[at] if at < len(values) else ''
+        if name in ('-C', '--git-dir', '--work-tree'):
+            if MARK.search(value):
+                unsure = True
+            elif name == '-C':
+                moves.append(value)
+            else:
+                named.append((name, value))
+        at += 1
+    places = []
+    for place in command.folders:
+        for move in moves:
+            place = located(move, place)
+        places.append(Repository(place, tuple(f'{name}={located(value, place)}' for name, value in named)))
+    # The files that Git is told of are named from there.
+    command.folders = [repository.place for repository in places]
+    verb, rest = (values[at], words[at + 1:]) if at < len(values) else ('', [])
+    if verb in GOES_ON and '--continue' in values:
+        verb, rest = 'commit', []
+    elif verb in ('lfs', 'subtree') and values[at + 1:at + 2] == ['push']:
+        verb = 'push'
+    return Call(command, verb, rest, places, unsure)
 
 
-def chosen(place: Path, top: str, stages: list[tuple[str, bool, str]], all_files: str) -> tuple[Path, list[str]] | None:
-    """The files that commands take from the disk, as words for Git, with the folder to name them from. None when they take none. An option
-    that matches `all_files` means every one."""
-    words = {os.path.expanduser(word) for _, _, rest in stages for word in tokens(rest) if len(word) < 4096}
+def stage_of(shell: Shell, call: Call, repository: Repository, top: str) -> Stage:
+    commits, paths, flags = call.verb == 'commit', [], set()
+    for word, role, flag in roles(call.words, LETTERS if commits else {}, OPTIONS, 'takes'):
+        flags.update([flag] if flag[:2] == '--' else flag)
+        if role == 'takes' and word.value[:1] != '-':
+            paths += shell.expand(word, repository.place)
+    # A name that the shell or another command works out may be any.
+    unknown = call.command.open or '--pathspec-from-file' in flags or len(paths) > 500 or any(call.unsure or re.search(r'^:|\{.*\.\.', path) or MARK.search(path) for path in paths)
+    every = unknown or not paths and bool(flags & ({'a', '--all'} if commits else {'A', 'u', '--all', '--update'}))
     # Git stops at a path that lies outside the repository.
-    named = [word for word in words if word and word[0] not in '-:' and '\n' not in word
-             and (os.path.realpath(place / word) + '/').startswith(os.path.realpath(top) + '/')]
-    if len(named) > 500 or any(unknown for _, unknown, _ in stages) or any(re.fullmatch(all_files, word) for word in words):
-        return Path(top), []
-    return (place, ['--', *named]) if named else None
+    places = [located(path, repository.place) for path in paths if len(path) < 4096 and '\0' not in path] if not every else []
+    inside = [place for place in places if (os.path.realpath(place) + '/').startswith(os.path.realpath(top) + '/')]
+    return Stage(every, inside, not commits and not flags & {'u', '--update'}, bool(flags & {'f', '--force'}))
 
 
-def on_disk(guard: Guard, place: Path, top: str, script: str, *repository: str) -> tuple[str, dict[str, list[str]]]:
-    """What the commands may stage: the changes to the files they name, and the new files that they add."""
-    stages = staging(script)
-    adds, diff, new, room = [stage for stage in stages if stage[0] != 'commit'], '', {}, MAX_DIFF
-    if taken := chosen(place, top, stages, r'-[a-zA-Z]*[aAu][a-zA-Z]*|--all|--update|:.*'):
-        diff = output(guard, taken[0], *repository, 'diff', *DIFF, *taken[1])
-    if taken := chosen(place, top, adds, r'-[a-zA-Z]*A[a-zA-Z]*|--all|:.*'):
-        base, files = taken
-        forced = files and any(re.search(r'\s(?:-[a-zA-Z]{0,20}f[a-zA-Z]{0,20}|--force)(?=\s|$)', rest) for _, _, rest in adds)
-        for name in output(guard, base, *repository, 'ls-files', '--others', '-z', *([] if forced else ['--exclude-standard']), *files).split('\0'):
-            path = base / name
-            if name and path.is_file() and not path.is_symlink() and room > 0:
-                new[name] = [guard.text_of(str(path))]
+def on_disk(guard: Guard, repository: Repository, shell: Shell, stages: list[Stage]) -> tuple[str, dict[str, list[str]]]:
+    """What the commands may stage: the changes to the files they name, and the new files that they add. `repository` is at its top."""
+    def paths(taken: list[Stage]) -> list[str]:
+        return [] if any(stage.every for stage in taken) else ['--', *dict.fromkeys(path for stage in taken for path in stage.paths)]
+
+    diff, new, room = '', {}, MAX_DIFF
+    if stages := [stage for stage in stages if stage.every or stage.paths]:
+        diff = output(guard, repository, 'diff', *DIFF, *paths(stages))
+    if adds := [stage for stage in stages if stage.adds]:
+        ignoring = [] if any(stage.forced for stage in adds) else ['--exclude-standard']
+        for name in output(guard, repository, 'ls-files', '--others', '-z', *ignoring, *paths(adds)).split('\0'):
+            path = f'{repository.place}/{name}'
+            if name and os.path.isfile(path) and not os.path.islink(path) and room > 0:
+                new[name] = [guard.text_of(path)]
                 room -= len(new[name][0])
         if room <= 0:
             guard.unfinished = 'These are more new files than Glow Up can check in time, so its guard read only a part of them.'
+    # What the call writes to a file before it adds that one.
+    top = os.path.realpath(repository.place) + '/'
+    made = {os.path.realpath(path).removeprefix(top): writers for path, writers in shell.wrote.items()
+            if os.path.realpath(path).startswith(top) and any(
+                stage.every or any(path == taken or path.startswith(f'{taken}/') or fnmatch(path, taken) for taken in stage.paths) for stage in stages)}
+    ignored = output(guard, repository, 'check-ignore', '-z', '--', *made).split('\0') if made else []
+    for name in made.keys() - set(ignored):
+        flow = Flow(shell)
+        for writer in made[name]:
+            flow.take(writer, 'goes' if copies(writer) else 'stays')
+        new[name] = [*new.get(name, []), *(guard.text_of(path) for path in guard.files_of(flow)), ' '.join(flow.texts)]
     return diff, new
 
 
-def check_commit(guard: Guard, place: Path, script: str) -> None:
-    top, mine = repository(guard, place)
+def check_commit(guard: Guard, repository: Repository, shell: Shell | None = None, calls: Sequence[Call] = ()) -> None:
+    """Check what is staged, and what the calls to Git would stage first."""
+    top, mine = top_of(guard, repository)
     if top:
-        found = fresh(guard, place, output(guard, place, 'diff', '--cached', *DIFF), mine)
-        if not found and script:
-            diff, new = on_disk(guard, place, top, script)
-            found = fresh(guard, place, diff, mine, new)
-    elif INIT.search(script) and place.is_dir() and not any(place in other.parents for other in guard.places(script)):
+        found = fresh(guard, repository, output(guard, repository, 'diff', '--cached', *DIFF), mine)
+        stages = [stage_of(shell, call, place, top) for call in calls for place in call.repositories if call.verb != 'init' and top_of(guard, place)[0] == top]
+        if not found and stages:
+            diff, new = on_disk(guard, repository._replace(place=top), shell, stages)
+            found = fresh(guard, repository, diff, mine, new)
+    elif any(call.verb == 'init' for call in calls) and os.path.isdir(repository.place):
         # The call makes the repository first, so a passing one says which files Git would take.
+        stages = [stage_of(shell, call, place, repository.place) for call in calls for place in call.repositories if call.verb != 'init' and place == repository]
         with tempfile.TemporaryDirectory() as folder:
-            output(guard, place, 'init', '--quiet', '--bare', folder)
-            _, new = on_disk(guard, place, str(place), script, '--git-dir', folder, '--work-tree', str(place))
-        found = fresh(guard, place, '', guard.private(os.path.realpath(place)), new)
+            output(guard, repository, 'init', '--quiet', '--bare', folder)
+            _, new = on_disk(guard, Repository(repository.place, (f'--git-dir={folder}', f'--work-tree={repository.place}')), shell, stages)
+        found = fresh(guard, repository, '', guard.private(os.path.realpath(repository.place)), new)
     else:
         return
     for kind in found.values():
         raise Refusal(f'The commit would add {kind}. Leave that file out of the commit, or take the text out of it first.')
 
 
-def check_push(guard: Guard, place: Path, script: str) -> None:
+def check_push(guard: Guard, repository: Repository, shell: Shell, call: Call, calls: Sequence[Call]) -> None:
     """Check the commits that no remote holds yet."""
-    top, mine = repository(guard, place)
+    top, mine = top_of(guard, repository)
     if not top:
         return
-    script = MOVES.sub(' ', script)
-    words, asked = tokens(script), tokens('\n'.join(part for part in PARTS.findall(script) if GIT.search(part)))
+    asked = {value for word in call.words for value in shell.expand(word)}
     if mine:
-        check_destination(guard, place, words)
+        check_destination(guard, repository, asked)
+    # No file can hold what parts one commit from the next here, since nobody can know it before.
+    part = os.urandom(16).hex()
+    refs = output(guard, repository, 'for-each-ref', f'--format={part}%(refname) %(if:equals=tag)%(objecttype)%(then)%(contents)%(end)', 'refs/heads', 'refs/tags')
+    known = dict(ref.split(' ', 1) for ref in refs.split(part)[1:])
     # The call can also go to another branch first. A word such as `@{u}..HEAD` would take commits away.
-    known = set(output(guard, place, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/tags').split())
-    names = {re.split('[:~^]', word.removeprefix('+'))[0] for word in words}
-    sent = {name for name in names if re.fullmatch('[0-9a-f]{7,64}', name)} | known & {start + name for name in names for start in ('', 'refs/', 'refs/heads/', 'refs/tags/')}
+    names = {re.split('[:~^]', value.removeprefix('+'))[0] for other in calls for word in other.words for value in shell.expand(word)}
+    named = known.keys() & {start + name for name in names for start in ('', 'refs/', 'refs/heads/', 'refs/tags/')}
+    sent = named | {name for name in names if re.fullmatch('[0-9a-f]{7,64}', name)}
     every = [option for option, forms in (('--branches', {'--all', '--branches', '--mirror'}), ('--tags', {'--tags', '--mirror'})) if forms & asked]
-    log = output(guard, place, 'log', '-p', '--cc', *DIFF, '--format=%x00%P%x00%B%x00', '--ignore-missing', *every, *sorted(sent), 'HEAD', '--not', '--remotes', '--',
-                 failed='Git could not show every commit that this push would send, so the guard of Glow Up did not check them all.' if known else '')
-    for parents, message, diff in batched(log.split('\0')[1:], 3):
-        (guard.scan_credentials if mine else guard.scan)(message, 'The message of a commit that this push would send')
+    log = output(guard, repository, 'log', '-p', '--cc', *DIFF, f'--format={part}%P{part}%B{part}', '--ignore-missing', *every, *sorted(sent), 'HEAD', '--not', '--remotes', '--',
+                 failed='Git could not show every commit that this push would send, so the guard of Glow Up did not check them all.' if known else '').split(part)[1:]
+    scan = guard.scan_credentials if mine else guard.scan
+    for name in named:
+        scan(known[name], f'The message of {name}, which this push would send,')
+    for parents, message, diff in zip(log[::3], log[1::3], log[2::3]):
+        scan(message, 'The message of a commit that this push would send')
         # A merge brings nothing new when it keeps the lines of both sides.
-        for kind in fresh(guard, place, diff, mine, bases=parents.split()).values():
+        for kind in fresh(guard, repository, diff, mine, bases=re.findall('[0-9a-f]{40,64}', parents)).values():
             raise Refusal(f'A commit that this push would send adds {kind}. Take it out of the commit first.')
 
 
-def check_destination(guard: Guard, place: Path, words: set[str]) -> None:
+def check_destination(guard: Guard, repository: Repository, words: set[str]) -> None:
     """A repository of private notes may go to a private repository on GitHub, and nowhere else."""
     addresses = {word for word in words if '://' in word or re.match(r'[\w.-]+@[\w.-]+:', word)}
-    for remote in output(guard, place, 'remote').split():
-        addresses.update(output(guard, place, 'remote', 'get-url', '--push', '--all', remote).split())
+    for remote in output(guard, repository, 'remote').split():
+        addresses.update(output(guard, repository, 'remote', 'get-url', '--push', '--all', remote).split())
     for address in addresses:
         name = GITHUB.fullmatch(address)
         try:
@@ -195,3 +260,22 @@ def check_destination(guard: Guard, place: Path, words: set[str]) -> None:
             private = ''
         if private != 'true':
             raise Refusal('This repository holds private notes, and they may go only to a GitHub repository that `gh` confirms is private.')
+
+
+def check_git(guard: Guard, shell: Shell) -> None:
+    """Check each commit and push of a script in the repository it runs in."""
+    calls = [call for command in shell.runs if (call := call_of(shell, command))]
+    stages = [call for call in calls if call.verb in ('add', 'stage', 'commit', 'init')]
+    for call in calls:
+        words = [(word, role, call.command) for word, role, _ in roles(call.words, LETTERS, OPTIONS, 'stays')] if call.verb in ('commit', 'tag') else []
+        if any(role in ('says', 'goes') for _, role, _ in words):
+            flow = Flow(shell)
+            flow.follow(words)
+            if any(role == 'goes' and word.value.endswith('-') for word, role, _ in words):
+                flow.input(call.command, 'goes')
+            guard.check_flow(flow, notes=not all(top_of(guard, repository)[1] for repository in call.repositories))
+        for repository in dict.fromkeys(call.repositories):
+            if call.verb == 'commit':
+                check_commit(guard, repository, shell, stages)
+            elif call.verb == 'push':
+                check_push(guard, repository, shell, call, calls)

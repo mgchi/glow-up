@@ -110,7 +110,7 @@ class ToolCallTests(Sandbox):
     def test_a_tool_that_sends_nothing_is_not_looked_at(self) -> None:
         note = self.write(self.notes / 'context.md', PASSAGE)
         with patch('guard.decide', side_effect=AssertionError('This tool sends nothing.')):
-            for tool in ('Read', 'Write', 'Edit', 'Grep', 'Glob', 'apply_patch', 'Agent', 'Task', 'TodoWrite'):
+            for tool in ('Read', 'Write', 'Edit', 'Grep', 'Glob', 'apply_patch', 'Agent', 'Task', 'TodoWrite', 'SendMessage', 'Workflow', 'send_input'):
                 with self.subTest(tool=tool):
                     self.assertEqual(self.call(tool, file_path=str(note), content=PASSAGE), {})
 

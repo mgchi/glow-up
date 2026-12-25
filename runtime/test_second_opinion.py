@@ -5,6 +5,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -226,19 +227,25 @@ class OpinionTests(Sandbox):
         self.assertEqual(ask('--file', self.home / 'question.txt', more=b'caf\xe9\n'), 'From a file.\n\ncaf\ufffd')
         self.assertEqual(ask('Is this plan sound?', '--file', self.home / 'question.txt', more=b''), 'Is this plan sound?\n\nFrom a file.')
 
+    def test_a_pipe_that_is_slow_is_waited_for(self) -> None:
+        # As in `make test | tail -5 | glow-up ask claude "Why does this fail?"`. The answer to half a question costs as much.
+        for words, reason in ((['Why does this fail?'], 'To ask without it, add </dev/null.'), ([], 'Glow Up waits for what is piped in.')):
+            read, write = os.pipe()
+            later = threading.Timer(0.5, lambda end=write: (os.write(end, b'FAILED\n'), os.close(end)))
+            later.start()
+            with open(read, encoding='utf-8') as given, patch('sys.stdin', given), patch('commands.INPUT_SECONDS', 0.1):
+                self.assertIn(reason, self.glow_up('ask', 'claude', *words))
+            later.join()
+            self.assertEqual(self.seen('claude', '.stdin'), '\n\n'.join([*words, 'FAILED']))
+
     def test_an_input_that_stays_open_and_silent_holds_nothing_up(self) -> None:
-        read, write = os.pipe()
-        self.addCleanup(os.close, write)
-        with open(read, encoding='utf-8') as given, patch('sys.stdin', given), patch('commands.INPUT_SECONDS', 0.1):
-            self.glow_up('ask', 'claude', 'One queue or two?')
-        self.assertEqual(self.seen('claude', '.stdin'), 'One queue or two?')
         # Claude Code can give a command a socket that stays open. No shell pipes a text through one.
         ours, theirs = socket.socketpair()
         self.addCleanup(theirs.close)
         started = time.monotonic()
-        with ours, ours.makefile(encoding='utf-8') as given, patch('sys.stdin', given), patch('commands.INPUT_SECONDS', 5):
+        with ours, ours.makefile(encoding='utf-8') as given, patch('sys.stdin', given):
             said = self.glow_up('ask', 'claude', 'Three queues?')
-        self.assertEqual((self.seen('claude', '.stdin'), 'standard input' in said), ('Three queues?', False))
+        self.assertEqual((self.seen('claude', '.stdin'), 'piped in' in said), ('Three queues?', False))
         self.assertLess(time.monotonic() - started, 4)
         with patch('sys.stdin', None):
             self.glow_up('ask', 'claude', 'No input at all?')
