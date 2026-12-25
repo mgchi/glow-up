@@ -73,7 +73,7 @@ mattered. Statements followed:
 | Model | Claude Code's own memory | With Glow Up added |
 | --- | --- | --- |
 | Opus 5.6 | 25 of 30 | 30 of 30 |
-| Haiku 5.5 | 54 of 90 | 84 of 90 |
+| Haiku 5.5 | 55 of 90 | 89 of 90 |
 
 Sessions took no longer and cost no more. [How we tested](evals/README.md)
 

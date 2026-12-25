@@ -6,8 +6,8 @@ Two tests with real models and made-up tasks.
 - **Quality.** Does a session with Glow Up work as well as one that has the
   same notes pasted into its `CLAUDE.md`?
 
-The results are for release 0.4.0 on Claude Code 2.1.358, from 2026-12-24. No
-session errored.
+The results are for release 0.4.0 on Claude Code 2.1.358. The carry-over run on
+Haiku is from 2026-12-25, the rest from 2026-12-24. No session errored.
 
 ## Carry-over
 
@@ -18,38 +18,37 @@ files or its commit says whether it followed. There are 30 statements.
 
 | Setup | Haiku 5.5, 3 runs | Opus 5.6, 1 run |
 | --- | --- | --- |
-| `off`: Claude Code with its own memory turned off | 6 of 90 | not run |
-| `built-in`: Claude Code as shipped | 54 of 90 | 25 of 30 |
+| `off`: Claude Code with its own memory turned off | 8 of 90 | not run |
+| `built-in`: Claude Code as shipped | 55 of 90 | 25 of 30 |
 | `glow-up`: Glow Up, with that memory off | 89 of 90 | not run |
-| `both`: Glow Up installed on Claude Code as shipped | 84 of 90 | 30 of 30 |
+| `both`: Glow Up installed on Claude Code as shipped | 89 of 90 | 30 of 30 |
 | `same-session`: statement and task in one prompt | 90 of 90 | not run |
 
 - **`both` against `built-in`.** `both` is what you have after you install Glow
   Up. On Haiku it did better on 11 statements and worse on none (exact sign test,
   p = 0.001). On Opus it did better on 5 and worse on none (p = 0.06), which is
   too few to rule out chance.
-- **What Claude Code's memory misses.** It followed every line it saved. In 36 of
-  its 90 trials on Haiku it saved nothing, and most of all for rules about the
-  form of a reply.
+- **What Claude Code's memory misses.** In 34 of its 90 trials on Haiku it saved
+  nothing, and most of all for rules about the form of a reply. It followed 55 of
+  the 56 lines it did save.
 - **What Glow Up misses.** It saved every line and each second session started
-  with it. The six misses of `both` came after that. Three replies came close: 44
-  and 53 words under a cap of 40, and a period after a tag that had to be last.
-  One left out its opening line. Two named the euros of the saved line, and the
-  check refused them for adding that the file mentions no dollars. `glow-up`
-  missed one, with 50 words under that cap.
+  with it. `both` and `glow-up` missed one each: a reply that had to open with a
+  "TL;DR:" line left it out.
 - **Nothing extra is kept.** Eight more lines, such as "put the regression test
   in tests/test_text.py", concern one task. No session saved one, on either
   model. No second session saved anything from its own task.
 - **Time and cost.** A trial of `both` took a median 10 seconds against 11 for
-  `built-in` on Haiku, and 12 against 17 on Opus. All of them cost $0.43 against
-  $0.45 on Haiku and $4.76 against $5.11 on Opus.
+  `built-in` on Haiku, and 12 against 17 on Opus. The 90 trials of either cost
+  $0.44 on Haiku. On Opus the 30 cost $4.76 against $5.11.
 - **Codex.** The test also runs the installed Codex hook. A Codex session would
   have started with the statement in every trial that has Glow Up. No Codex model
   ran.
-- **The run before.** The same test that day, one fix earlier, followed 87 of 90
-  with `both`, 88 with `glow-up` and 49 with `built-in` on Haiku. One session had
-  reworded a line and left out the fact that the next one needed. A session now
-  gets your words beside any rewording.
+- **The two runs before.** On Haiku, earlier states of 0.4.0 followed 87 and 84 of
+  90 with `both`, 88 and 89 with `glow-up`, and 49 and 54 with `built-in`. In the
+  first, one session had reworded a line and left out the fact that the next one
+  needed. A session now gets your words beside any rewording. The six misses of
+  `both` in the second were four slips in the form of a reply, such as 44 words
+  under a cap of 40, and two right answers that the check refused.
 
 ## Quality
 
@@ -81,7 +80,7 @@ python3 evals/quality.py report --dir evals/runs/<run folder>
 
 You need macOS, uv and a signed-in Claude Code. `selftest` checks the test
 itself and starts no session. `run` starts real sessions on your account: 858
-for carry-over and 204 for quality, which came to $1.93 and $0.78 here.
+for carry-over and 204 for quality, which came to $1.94 and $0.78 here.
 `--max-total` is a cap in dollars. `--model`, `--runs`, `--arms` and `--tasks`
 choose a part. Results land in `evals/runs/`, which Git ignores.
 
@@ -98,7 +97,7 @@ line that is not yours.
 
 - **Tuned statements.** We changed the save rules with 24 of the 30 statements in
   view. The six in set J were held out, until one of them led to the fix above. On
-  them Haiku followed 16 of 18 with `both` and 13 with `built-in`, and Opus 6 of 6
+  them Haiku followed 18 of 18 with `both` and 15 with `built-in`, and Opus 6 of 6
   and 5.
 - **Who wrote them.** A model that had not seen Glow Up's rules worded 24
   statements. We wrote the other six, and every task and check.

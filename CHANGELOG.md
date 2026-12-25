@@ -2,7 +2,7 @@
 
 Each release lists what changed for someone who uses Glow Up. `glow-up --version` prints the release you have installed.
 
-## 0.4.0 (2026-12-24)
+## 0.4.0 (2026-12-25)
 
 Over 40% of the code is gone. Glow Up answers a tool call about seven times as fast and asks for fewer steps. Your settings, notes and saved lines carry over. Restart your agent sessions now: one that began before the update still names commands that are gone.
 

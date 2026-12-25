@@ -31,7 +31,7 @@ If you work in one repository with Claude Code alone, they may be all you need.
 
 In [our test](../evals/README.md), a new session on Opus 5.6 followed 25 of 30
 statements with Claude Code's own memory, and all 30 with Glow Up added. On Haiku
-5.5 it was 54 of 90, and 84 with Glow Up. Claude Code's memory most often left out
+5.5 it was 55 of 90, and 89 with Glow Up. Claude Code's memory most often left out
 rules about the form of a reply.
 
 ## Set it up
