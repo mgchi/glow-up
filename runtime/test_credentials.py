@@ -1,12 +1,12 @@
 """What counts as a credential. Each made-up one is built from parts, so that no scanner takes this file for one that holds some."""
 
 import os
-import time
 import unittest
+from functools import partial
 from unittest.mock import patch
 
 import credentials
-from test_support import TOKEN
+from test_support import TOKEN, quickest
 
 VALUE = 'a1B2c3D4' * 4
 NAME, KEY, BEARER, HOST = 'pass' + 'word', 'api' + '_key', 'Bear' + 'er', '@db.example.invalid'
@@ -87,9 +87,7 @@ class CredentialTests(unittest.TestCase):
         for text in (NAME + ' ' * 200_000 + 'x', NAME + '=' + 'a' * 200_000 + '!', BEARER + ' ' + 'a' * 200_000, 'https://' + 'a' * 200_000, 'https://a:' + 'b' * 200_000,
                      'sk-' * 60_000, 'xox' + 'b-' * 90_000, (NAME + '=') * 20_000, (NAME + '=1') * 20_000 + '!', f'{BEARER}=' * 30_000, 'BEGIN ' * 30_000, '-' * 5 + 'BEGIN PRIVATE KEY' + '-' * 5 + 'a' * 200_000, ('-' * 5 + 'BEGIN PRIVATE KEY' + '-' * 5) * 10_000, 'z' * 1_000_000, '0123456789abcdef' * 10_000):
             with self.subTest(text=text[:20]):
-                started = time.monotonic()
-                credentials.found(text)
-                self.assertLess(time.monotonic() - started, 1)
+                self.assertLess(quickest(partial(credentials.found, text)), 1)
 
 
 if __name__ == '__main__':

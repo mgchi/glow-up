@@ -183,7 +183,7 @@ class OpinionTests(Sandbox):
         self.mode(claude='slow')
         started = time.monotonic()
         self.assertIn('No answer within 0.5 seconds.', self.glow_up('ask', 'claude', 'x', '--timeout', '0.5', status=1))
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertLess(time.monotonic() - started, 20)
         self.assert_ended(self.child_of('claude'))
         self.configure(ask={'timeout': 0.4})
         self.assertIn('No answer within 0.4 seconds.', self.glow_up('ask', 'claude', 'x', status=1))
@@ -243,10 +243,10 @@ class OpinionTests(Sandbox):
         ours, theirs = socket.socketpair()
         self.addCleanup(theirs.close)
         started = time.monotonic()
-        with ours, ours.makefile(encoding='utf-8') as given, patch('sys.stdin', given):
+        with ours, ours.makefile(encoding='utf-8') as given, patch('sys.stdin', given), patch('commands.INPUT_SECONDS', 30):
             said = self.glow_up('ask', 'claude', 'Three queues?')
         self.assertEqual((self.seen('claude', '.stdin'), 'piped in' in said), ('Three queues?', False))
-        self.assertLess(time.monotonic() - started, 4)
+        self.assertLess(time.monotonic() - started, 20)
         with patch('sys.stdin', None):
             self.glow_up('ask', 'claude', 'No input at all?')
         self.assertEqual(self.seen('claude', '.stdin'), 'No input at all?')

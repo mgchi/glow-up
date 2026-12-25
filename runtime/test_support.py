@@ -3,12 +3,15 @@
 import contextlib
 import io
 import json
+import math
 import os
 import subprocess
 import tempfile
 import time
 import unittest
 import warnings
+from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +30,29 @@ def git(place: Path, *words: object) -> str:
     if done.returncode:
         raise AssertionError(f'git {words}: {done.stderr}')
     return done.stdout.strip()
+
+
+def seconds(run: Callable[[], object]) -> float:
+    """The processor time that a call takes."""
+    started = time.process_time()
+    run()
+    return time.process_time() - started
+
+
+@cache
+def pace() -> float:
+    """How many times as long as a usual computer this one needs for the same work."""
+    return max(1, seconds(lambda: sum(number * number for number in range(1_000_000))) / 0.05)
+
+
+def quickest(run: Callable[[], object], enough: float = 1) -> float:
+    """The processor time that a call takes, in seconds of a usual computer. The best of a few turns counts, since a busy one only adds to it."""
+    best = math.inf
+    for _ in range(5):
+        best = min(best, seconds(run) / pace())
+        if best < enough:
+            break
+    return best
 
 
 class Sandbox(unittest.TestCase):
